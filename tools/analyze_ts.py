@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 """分析 pushgateway 快照的时间戳，判断是瞬时还是聚合"""
-import re, subprocess, collections, datetime
+import re, sys, collections, datetime
 
-URL = "http://10.0.0.10/ops/pushgateway/metrics"
-raw = subprocess.run(["curl","-s","-u","ops_sign_key:3cacf1dd89faa5e2","--max-time","90",URL],
-                     capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+# 仅分析已导出的本地指标快照，禁止在脚本中保存访问凭据。
+if len(sys.argv) != 2:
+    raise SystemExit(f"用法：python {sys.argv[0]} <本地指标快照.txt>")
+with open(sys.argv[1], encoding="utf-8-sig") as snapshot:
+    raw = snapshot.read()
 
 ts_list = []
+series_times = collections.defaultdict(set)
 job_ts = collections.defaultdict(list)
 for line in raw.splitlines():
     if not line or line.startswith('#'):
@@ -17,12 +20,15 @@ for line in raw.splitlines():
     d = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', m.group(2)))
     ts = int(m.group(4))
     ts_list.append(ts)
+    series_times[m.group(1), tuple(sorted(d.items()))].add(ts)
     job_ts[d.get('job','?')].append(ts)
 
 def fmt(ms):
     return datetime.datetime.fromtimestamp(ms/1000).strftime('%Y-%m-%d %H:%M:%S')
 
 print(f"样本数: {len(ts_list)}")
+if not ts_list:
+    raise SystemExit("快照中没有带毫秒时间戳的有效样本。")
 print(f"最早推送: {fmt(min(ts_list))}")
 print(f"最晚推送: {fmt(max(ts_list))}")
 print(f"跨度(秒): {(max(ts_list)-min(ts_list))/1000:.1f}")
@@ -33,14 +39,5 @@ for job in sorted(job_ts):
     t = job_ts[job]
     print(f"  {job}: {fmt(min(t))} ~ {fmt(max(t))}  ({len(set(t))} 个不同时间戳, {len(t)} 系列)")
 
-# 检查同一系列是否有多条不同数值（说明只有1个样本）
-print("\n===== 单一指标名的样本数量检查（>1 表示有多个时间点的值） =====")
-cnt = collections.Counter()
-for line in raw.splitlines():
-    if not line or line.startswith('#'):
-        continue
-    m = re.match(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)', line)
-    if m:
-        cnt[m.group(1)] += 1
-print("  agent_scrapes_total 等 job 级指标会出现多系列，属正常。")
-print("  结论：每个 series 在文本中仅出现 1 次 → 只有 1 个时间点的值（瞬时快照）")
+multiple = sum(len(times) > 1 for times in series_times.values())
+print(f"共 {len(series_times)} 个时间序列，其中 {multiple} 个包含多个时间点。")

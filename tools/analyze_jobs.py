@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """按 job 分组展示 instance，帮助定位 7 台服务器"""
-import re, subprocess, collections
+import re, sys, collections
 
-URL = "http://10.0.0.10/ops/pushgateway/metrics"
-raw = subprocess.run(["curl","-s","-u","ops_sign_key:3cacf1dd89faa5e2","--max-time","90",URL],
-                     capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+# 仅分析已导出的本地指标快照，禁止在脚本中保存访问凭据。
+if len(sys.argv) != 2:
+    raise SystemExit(f"用法：python {sys.argv[0]} <本地指标快照.txt>")
+with open(sys.argv[1], encoding="utf-8-sig") as snapshot:
+    raw = snapshot.read()
 
 job_inst = collections.defaultdict(collections.Counter)
 job_app = collections.defaultdict(collections.Counter)

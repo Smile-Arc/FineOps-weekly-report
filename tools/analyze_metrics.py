@@ -1,15 +1,14 @@
 # -*- coding: utf-8 -*-
-"""抓取 pushgateway /metrics，统计指标名与常见标签，判断可用性"""
+"""离线读取指标快照，统计指标名与常见标签，判断可用性"""
 import re
-import subprocess
+import sys
 import collections
 
-URL = "http://10.0.0.10/ops/pushgateway/metrics"
-
-raw = subprocess.run(
-    ["curl", "-s", "-u", "ops_sign_key:3cacf1dd89faa5e2", "--max-time", "60", URL],
-    capture_output=True, text=True, encoding="utf-8", errors="replace"
-).stdout
+# 仅分析已导出的本地指标快照，禁止在脚本中保存访问凭据。
+if len(sys.argv) != 2:
+    raise SystemExit(f"用法：python {sys.argv[0]} <本地指标快照.txt>")
+with open(sys.argv[1], encoding="utf-8-sig") as snapshot:
+    raw = snapshot.read()
 
 print("total bytes:", len(raw))
 
@@ -41,13 +40,13 @@ for k, v in label_keys.most_common():
     print(f"  {k}: {v}")
 
 print("\n===== target_belong_app 取值 =====")
-for k, v in label_vals.get('target_belong_app', {}).most_common():
+for k, v in label_vals['target_belong_app'].most_common():
     print(f"  {k}: {v}")
 
 print("\n===== job 取值 =====")
-for k, v in label_vals.get('job', {}).most_common():
+for k, v in label_vals['job'].most_common():
     print(f"  {k}: {v}")
 
 print("\n===== instance 取值 (前60) =====")
-for k, v in label_vals.get('instance', {}).most_common(60):
+for k, v in label_vals['instance'].most_common(60):
     print(f"  {k}: {v}")

@@ -20,6 +20,7 @@ import argparse
 import ctypes
 import base64
 import gzip
+import hashlib
 import datetime as dt
 import io
 import json
@@ -39,6 +40,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.cookiejar import CookieJar
+import copy
+import queue
+import threading
+if "--data-dir" in sys.argv:
+    _index = sys.argv.index("--data-dir")
+    if _index + 1 >= len(sys.argv):
+        raise ValueError("--data-dir 缺少路径")
+    os.environ["FINEOPS_DATA_DIR"] = os.path.abspath(sys.argv[_index + 1])
+import fineops_peaks as peaks
+import fineops_schedule as peak_schedule
+from fineops_runtime import (VERSION, data_dir, atomic_json, FileLock, cancellation,
+                             TaskCancelled, Cancelled, check_cancelled, interruptible_wait,
+                             redact, register_secret, protect_secret, unprotect_secret,
+                             validate_config)
 
 try:
     from openpyxl import load_workbook
@@ -49,11 +64,20 @@ except ImportError:
 
 try:                                    # 仅 GUI 需要；无 tkinter 的环境（沙箱 CLI）可缺省
     import tkinter as tk
-    from tkinter import ttk, messagebox, filedialog, scrolledtext
+    from tkinter import ttk, filedialog, scrolledtext
+    import fineops_messages as messagebox
+    from fineops_messages import ModalWindow
+    from fineops_ui import Button, Entry, CheckBox, ComboBox, RadioButton, label, card, BG, CARD, TEXT, SUB, SOFT, PRIMARY, FONT
+    import customtkinter as ctk
     _TK_OK = True
 except Exception:
     _TK_OK = False
 
+
+# Bind all demo paths before creating any config, log or ledger constants.
+DEMO_MODE = "--demo" in sys.argv[1:]
+if DEMO_MODE:
+    os.environ["FINEOPS_DATA_DIR"] = os.path.join(data_dir(), "demo")
 
 # ============================== 常量 / 配置 ==============================
 DEFAULT_CONFIG = {
@@ -73,21 +97,9 @@ DEFAULT_CONFIG = {
     "feishu_enable": False,
     "feishu_dry_run": False,
     "feishu_tasks": [],                 # 飞书填报任务（⑥ 区块里添加/编辑）
-    "feishu_base_url": ("https://szlanyou.feishu.cn/base/YOUR_FEISHU_BASE_TOKEN"
-                        "?table=tblbt94FOkP4EXAC&view=vew0iTB998"),
-    "feishu_web": {
-        "port": 9333,
-        "tables": {
-            "BI": {"base_url": ("https://szlanyou.feishu.cn/base/YOUR_FEISHU_BASE_TOKEN"
-                                "?table=tblbt94FOkP4EXAC&view=vew0iTB998"),
-                   "table_name": "帆软BI", "view_id": "vew0iTB998",
-                   "date_fld": "", "content_fld": "", "result_fld": "", "pressure_opt": ""},
-            "FR": {"base_url": ("https://szlanyou.feishu.cn/base/YOUR_FEISHU_BASE_TOKEN"
-                                "?table=tblNNgmytPgk2OFD&view=vew0iTB998"),
-                   "table_name": "帆软Report", "view_id": "vew0iTB998",
-                   "date_fld": "", "content_fld": "", "result_fld": "", "pressure_opt": ""},
-        },
-    },
+    "feishu_base_url": "",
+    "feishu_web": {"port": 9333, "tables": {}},
+
 }
 
 TASK_NAME = "FineOps周报填报-自动采集"
@@ -107,7 +119,7 @@ SERVER_ENV = {
     "10.136.13.21": "FR", "10.136.13.184": "FR", "10.136.13.80": "FR",
 }
 
-CONFIG = dict(DEFAULT_CONFIG)
+CONFIG = copy.deepcopy(DEFAULT_CONFIG)
 
 
 def app_dir() -> str:
@@ -116,11 +128,11 @@ def app_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
-CONFIG_FILE = os.path.join(app_dir(), "config.json")
-THRESH_FILE = os.path.join(app_dir(), "thresholds.json")
-PRESSURE_FILE = os.path.join(app_dir(), "pressure_store.json")
-USERCNT_FILE = os.path.join(app_dir(), "user_count_store.json")
-LOG_FILE = os.path.join(app_dir(), "run.log")
+CONFIG_FILE = os.path.join(data_dir(), "config.json")
+THRESH_FILE = os.path.join(data_dir(), "thresholds.json")
+PRESSURE_FILE = os.path.join(data_dir(), "pressure_store.json")
+USERCNT_FILE = os.path.join(data_dir(), "user_count_store.json")
+LOG_FILE = os.path.join(data_dir(), "run.log")
 SHEET = "负载情况"
 
 # PyInstaller --windowed 打包后 sys.stdout/stderr 为 None，print 会抛 "lost sys.stdout"
@@ -130,51 +142,114 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
-def load_config():
+def load_config(*, require_existing=False):
     global CONFIG
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     try:
         with open(CONFIG_FILE, encoding="utf-8") as fh:
             d = json.load(fh)
-        CONFIG.update({k: d[k] for k in DEFAULT_CONFIG if k in d})
-    except Exception:
-        pass
-    return CONFIG
+        if not isinstance(d, dict):
+            raise ValueError("配置根节点必须是对象")
+        cfg.update(d)
+        if "feishu_tasks" not in d:
+            cfg["feishu_tasks"] = [t for t in migrate_feishu_tasks(d)
+                                   if "YOUR_" not in str(t.get("base_url", ""))]
+        if d.get("password_protected"):
+            try:
+                cfg["password"] = unprotect_secret(d["password_protected"])
+            except Exception as ex:
+                log("[配置] " + str(ex))
+                cfg["password"] = ""
+    except FileNotFoundError:
+        if require_existing:
+            cfg["_config_error"] = "找不到定时统计配置文件"
+        elif os.path.isfile(os.path.join(app_dir(), "config.json")):
+            log("[配置] 发现程序目录中的旧配置，请在设置页选择「导入旧配置」迁移；旧文件保持原样")
+    except (OSError, ValueError) as ex:
+        if not require_existing:
+            log("[配置] 读取失败，请修复或导入备份；当前使用默认配置：" + str(ex))
+        cfg["_config_error"] = str(ex)
+    for key in ("host", "username", "password"):
+        env = "FINOPS_" + key.upper()
+        if env in os.environ:
+            cfg[key] = os.environ[env]
+    register_secret(cfg.get("password"))
+    register_secret(cfg.get("username"))
+    if not require_existing:
+        CONFIG = cfg
+    return cfg
 
 
 def save_config(cfg=None):
-    cfg = cfg or CONFIG
+    cfg = CONFIG if cfg is None else cfg
     try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        if cfg.get("_config_error"):
+            raise ValueError("现有配置损坏，已阻止覆盖。请在设置中导入有效配置或修复原文件")
+        saved = copy.deepcopy(cfg)
+        password = saved.pop("password", "")
+        saved.pop("password_protected", None)
+        if saved.get("remember_password") and password and "FINOPS_PASSWORD" not in os.environ:
+            saved["password_protected"] = protect_secret(password)
+        for key in ("host", "username"):
+            if "FINOPS_" + key.upper() in os.environ:
+                saved.pop(key, None)
+        atomic_json(CONFIG_FILE, saved)
         return True
     except Exception as e:
-        print(f"[警告] 配置保存失败: {e}")
+        log(f"[警告] 配置保存失败: {e}")
         return False
 
 
 def log(msg):
-    """写日志：GUI 进文本框，命令行打印；自启动静默模式追加到 run.log"""
-    line = f"[{dt.datetime.now():%H:%M:%S}] {msg}"
+    """Redacted log queue: workers never call Tk, even via after()."""
+    line = f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {redact(msg)}"
     try:
         print(line, flush=True)
     except Exception:
         pass
     try:
-        w = getattr(log, "_widget", None)
-        if w is not None:
-            w.after(0, lambda: (w.insert("end", line + "\n"), w.see("end")))
+        q = getattr(log, "_queue", None)
+        if q is not None:
+            q.put(line)
     except Exception:
         pass
-    fh = getattr(log, "_file", None)
-    if fh:
-        try:
-            fh.write(line + "\n")
-            fh.flush()
-        except Exception:
-            pass
+    try:
+        with _LOG_LOCK:
+            if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 2_000_000:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+            with open(LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+_LOG_LOCK = threading.Lock()
 
 
 # ============================== HTTP（标准库） ==============================
+import math
+from fineops_runtime import TaskCancelled, check_cancelled, interruptible_wait
+
+REPORT_TZ = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
+
+
+def report_datetime(timestamp):
+    """FineOps 的无时区日期始终按业务时区解释，不依赖运行电脑设置。"""
+    return dt.datetime.fromtimestamp(timestamp, REPORT_TZ).replace(tzinfo=None)
+
+
+def report_timestamp(value):
+    return value.replace(tzinfo=REPORT_TZ).timestamp() if value.tzinfo is None else value.timestamp()
+
+
+def finite_number(value):
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 class NetError(Exception):
     """网络层错误（连不上/超时），可尝试拉起 aTrust 后重试"""
 
@@ -199,7 +274,8 @@ class HttpSession:
         except KeyError:
             pass
 
-    def request(self, method, url, params=None, json_body=None, headers=None, timeout=180):
+    def request(self, method, url, params=None, json_body=None, headers=None, timeout=30):
+        check_cancelled()
         if params:
             url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
         data = None
@@ -210,11 +286,13 @@ class HttpSession:
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
             with self.op.open(req, timeout=timeout) as r:
-                return r.status, r.headers, r.read()
+                result = r.status, r.headers, r.read()
+                check_cancelled()
+                return result
         except urllib.error.HTTPError as e:
             return e.code, e.headers, e.read()
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
-            raise NetError(f"{type(e).__name__}: {e}") from e
+            raise NetError(f"{method} {urllib.parse.urlsplit(url).path}: 网络连接失败或超时（{type(e).__name__}）") from e
 
 
 # ============================== FineOps 客户端 ==============================
@@ -231,30 +309,46 @@ class FineOps:
 
     # ---- 网络重试（aTrust）----
     def _req(self, method, url, **kw):
-        wait = int(self.cfg.get("atrust_wait") or 0)
+        check_cancelled()
+        wait = min(max(int(self.cfg.get("atrust_wait") or 0), 1), 60)
         exe = (self.cfg.get("atrust_exe") or "").strip()
-        attempt, max_try = 0, (3 if exe else 1)
-        while True:
+        if _is_atrust_login_helper(exe):
+            exe = ""
+        timeout = min(max(float(self.cfg.get("request_timeout", 30)), 1), 60)
+        kw["timeout"] = min(float(kw.get("timeout", timeout)), timeout)
+        # 仅重试本客户端的只读请求和登录；外部写操作绝不经此重试。
+        retry_safe = method.upper() == "GET" or "/skywalking_oap/query/" in url or url.endswith("/ops/decision/login")
+        max_try = min(max(int(self.cfg.get("request_attempts", 3)), 1), 3) if retry_safe else 1
+        endpoint = f"{method} {urllib.parse.urlsplit(url).path}"
+        for attempt in range(max_try):
+            check_cancelled()
             try:
-                return self.s.request(method, url, **kw)
+                result = self.s.request(method, url, **kw)
+                if result[0] not in (429, 502, 503, 504) or attempt == max_try - 1:
+                    return result
+                self._log(f"[网络] {endpoint}: HTTP {result[0]}，有限重试 {attempt + 1}/{max_try - 1}")
             except NetError as e:
-                attempt += 1
-                if attempt >= max_try or not exe:
+                if attempt == max_try - 1:
                     raise
-                self._log(f"[网络] 连接失败：{e}")
-                self._log(f"[网络] 尝试启动 aTrust 并等待 {wait} 秒后重试 ({attempt}/{max_try - 1}) ...")
-                _launch_atrust(exe)
-                time.sleep(max(wait, 1))
+                self._log(f"[网络] {endpoint}: {e}，有限重试 {attempt + 1}/{max_try - 1}")
+                if exe and attempt == 0:
+                    _launch_atrust(exe)
+                    interruptible_wait(wait)
+            interruptible_wait(min(2 ** attempt, 4))
 
     # ---- 登录 / 会话 ----
     def login(self):
         url = f"{self.base}/ops/decision/login"
         st, hdr, body = self._req("POST", url, json_body={
             "username": self.cfg.get("username"), "password": self.cfg.get("password")}, timeout=30)
-        txt = body.decode("utf-8", errors="replace")
-        if st != 200 or "accessToken" not in txt:
-            raise RuntimeError(f"FineOps 登录失败: HTTP {st} {txt[:200]}")
-        self.token = json.loads(txt)["data"]["accessToken"]
+        try:
+            result = json.loads(body.decode("utf-8"))
+            token = (result.get("data") or {}).get("accessToken")
+        except (ValueError, AttributeError, UnicodeError):
+            token = None
+        if st != 200 or not isinstance(token, str) or not token:
+            raise RuntimeError(f"POST /ops/decision/login: 登录失败（HTTP {st}），请检查账号、密码或网络登录页")
+        self.token = token
         return self
 
     @property
@@ -274,36 +368,51 @@ class FineOps:
             return True
         if "text/html" in ct and ("decision" in txt or "/com/fr/web" in txt):
             return True
-        if authorized and '"errorCode"' in txt:
-            return True
         return False
 
     def relogin(self):
-        for c in list(self.jar):
-            self.jar.clear(c.domain, c.path, c.name)
+        # opsClusterID 是项目选择器而非凭据；重登后保留本次只读查询的目标项目。
+        selectors = [(c.name, c.value, c.domain, c.path) for c in self.s.jar if c.name == "opsClusterID"]
+        for c in list(self.s.jar):
+            self.s.jar.clear(c.domain, c.path, c.name)
         self.token = None
         self._pid.clear()
-        return self.login()
+        self.login()
+        for name, value, domain, path in selectors:
+            self.s.add_cookie(name, value, domain, path)
+        return self
 
     def request(self, method, url, **kw):
         """统一出口：会话失效自动重登重试一次"""
+        authorized = "Authorization" in (kw.get("headers") or {})
         if self.token is None:
             self.login()
-        authorized = "headers" in kw
+            if authorized:
+                kw["headers"] = {**kw["headers"], **self._auth}
         st, hdr, body = self._req(method, url, **kw)
+        check_cancelled()
         if self._is_auth_fail(st, hdr, body, authorized):
             self._log("[会话] 已失效，重新登录后重试 ...")
             self.relogin()
             if authorized:
-                kw["headers"] = self._auth
+                kw["headers"] = {**kw["headers"], **self._auth}
             st, hdr, body = self._req(method, url, **kw)
+        endpoint = f"{method} {urllib.parse.urlsplit(url).path}"
+        if self._is_auth_fail(st, hdr, body, authorized):
+            raise RuntimeError(f"{endpoint}: 重新登录后鉴权仍失效（HTTP {st}）")
+        if not 200 <= st < 300:
+            raise RuntimeError(f"{endpoint}: HTTP {st}" + ("，没有访问权限" if st == 403 else ""))
+        self._last_endpoint = endpoint
         return st, hdr, body
 
     def json_of(self, st, hdr, body):
         try:
-            return json.loads(body.decode("utf-8", errors="replace"))
+            result = json.loads(body.decode("utf-8", errors="strict"))
+            if not isinstance(result, dict):
+                raise ValueError("JSON root is not an object")
+            return result
         except Exception as e:
-            raise RuntimeError(f"接口返回非 JSON: HTTP {st} {body[:200]!r}") from e
+            raise RuntimeError(f"{getattr(self, '_last_endpoint', '接口')}: 返回无效 JSON（HTTP {st}）") from e
 
     # ---- /ops/decision/ops/* ----
     def project_id(self, group: str) -> str:
@@ -313,7 +422,7 @@ class FineOps:
                                      headers=self._auth, timeout=60)
         j = self.json_of(st, hdr, body)
         if "data" not in j:
-            raise RuntimeError(f"查询项目列表失败: HTTP {st} {body[:200]!r}")
+            raise RuntimeError(f"GET /ops/decision/ops/config/clusters: 查询项目列表失败（HTTP {st}）")
         for it in j["data"]:
             if it.get("containerNamePrefix") == group:
                 self._pid[group] = it["projectId"]
@@ -333,13 +442,19 @@ class FineOps:
             self.s.remove_cookie("opsClusterID", domain=host)
         j = self.json_of(st, hdr, body)
         if "values" not in (j.get("data") or {}):
-            raise RuntimeError(f"调度压力接口返回异常: HTTP {st} {body[:200]!r}")
+            raise RuntimeError(f"GET /ops/decision/ops/load/schedule/pressure: 返回结构异常（HTTP {st}）")
         vals = j["data"]["values"]
         if not vals:
             return None, 0, None, None
-        sc = [v["value"][1] for v in vals]
-        ts = [v["value"][0] for v in vals]
-        return max(sc), len(vals), ts[0], ts[-1]
+        pts = [(v["value"][0], finite_number(v["value"][1])) for v in vals
+               if isinstance(v, dict) and isinstance(v.get("value"), (list, tuple)) and len(v["value"]) >= 2]
+        pts = [(stamp, value) for stamp, value in pts if value is not None]
+        # Preserve the four-value public contract while retaining actual timestamps.
+        normalized = peaks.samples(pts)
+        if not normalized:
+            return None, 0, None, None
+        return peaks.PressureResult(max(v for _, v in normalized), len(normalized),
+                                    min(stamp for stamp, _ in pts), max(stamp for stamp, _ in pts), normalized)
 
     # ---- SkyWalking ----
     def user_count_peak(self, group: str, start_ms: int, end_ms: int, step: int = 30) -> dict:
@@ -351,21 +466,34 @@ class FineOps:
             json_body={"startTime": start_ms, "endTime": end_ms, "groupId": group,
                        "workType": "", "step": step, "metricTable": "service_user_count"},
             timeout=120)
-        rows = self.json_of(st, hdr, body).get("data") or []
+        payload = self.json_of(st, hdr, body)
+        if "data" not in payload or not isinstance(payload["data"], list):
+            raise RuntimeError("POST /skywalking_oap/query/metrics/service: 返回结构异常")
+        rows = payload["data"]
         pts = []
+        s, e = report_datetime(start_ms / 1000), report_datetime(end_ms / 1000)
         for x in rows:
-            if x.get("value") is None:
+            value = finite_number(x.get("value"))
+            if value is None:
                 continue
             ts = None
             ds = str(x.get("date") or "")
             m = re.match(r"(\d{2}):(\d{2})\s+(\d{2})-(\d{2})$", ds)
             if m:
                 hh, mm, mo, dd = (int(g) for g in m.groups())
-                try:
-                    ts = int(dt.datetime(dt.date.today().year, mo, dd, hh, mm).timestamp() * 1000)
-                except ValueError:
-                    ts = None
-            pts.append((ts, x.get("value"), ds))
+                # 接口没有年份；从请求区间推断，并严格裁掉区间外的点。
+                candidates = []
+                for year in range(s.year, e.year + 1):
+                    try:
+                        candidate = int(report_timestamp(dt.datetime(year, mo, dd, hh, mm)) * 1000)
+                        if start_ms <= candidate <= end_ms:
+                            candidates.append(candidate)
+                    except ValueError:
+                        continue
+                if candidates:
+                    ts = min(candidates)
+            if ts is not None:
+                pts.append((ts, value, ds))
         if not pts:
             return {"max": None, "when": None, "n": 0, "first_ms": None,
                     "clamped": True, "empty": True}
@@ -373,15 +501,17 @@ class FineOps:
         when = next(d for _t, v, d in pts if v == mx)
         real = [t for t, _v, _d in pts if t]
         first_ms = min(real) if real else None
-        clamped = bool(first_ms and first_ms - start_ms > 15 * 60 * 1000)
+        clamped = bool(first_ms and first_ms - start_ms > peaks.USER_START_SECONDS * 1000)
         return {"max": mx, "when": when, "n": len(pts), "first_ms": first_ms,
+                "last_ms": max(real) if real else None,
+                "samples": peaks.samples([(t, v) for t, v, _ in pts]),
                 "clamped": clamped, "empty": False}
 
     def user_count_peak_history(self, group: str, start_ms: int, end_ms: int) -> dict:
         """「健康观测 → 历史分析」用的月度接口：能取到整月，弥补实时接口只留 7 天的问题。
         粒度为 3 小时（step=3）。返回 {"max","when","n","months"}"""
-        s = dt.datetime.fromtimestamp(start_ms / 1000)
-        e = dt.datetime.fromtimestamp(end_ms / 1000)
+        s = report_datetime(start_ms / 1000)
+        e = report_datetime(end_ms / 1000)
         y, mo = s.year, s.month
         months = []
         while (y, mo) <= (e.year, e.month):
@@ -390,15 +520,26 @@ class FineOps:
             if mo > 12:
                 y, mo = y + 1, 1
 
-        best, when, n = None, None, 0
+        best, when, n, errors = None, None, 0, []
         for ym in months:
-            st, hdr, body = self.request(
-                "POST", f"{self.base}/skywalking_oap/query/metrics/history/service?groupId={group}",
-                json_body={"step": 3, "groupId": group, "workType": "", "date": ym,
-                           "metricTable": "service_user_count"},
-                timeout=90)
-            for x in (self.json_of(st, hdr, body).get("data") or []):
-                if x.get("value") is None:
+            check_cancelled()
+            try:
+                st, hdr, body = self.request(
+                    "POST", f"{self.base}/skywalking_oap/query/metrics/history/service?groupId={group}",
+                    json_body={"step": 3, "groupId": group, "workType": "", "date": ym,
+                               "metricTable": "service_user_count"},
+                    timeout=90)
+                payload = self.json_of(st, hdr, body)
+                if "data" not in payload or not isinstance(payload["data"], list):
+                    raise RuntimeError("POST /skywalking_oap/query/metrics/history/service: 返回结构异常")
+            except TaskCancelled:
+                raise
+            except Exception as ex:
+                errors.append(f"历史分析/{ym}: {ex}")
+                continue
+            for x in payload["data"]:
+                value = finite_number(x.get("value"))
+                if value is None:
                     continue
                 mt = re.match(r"(\d{2}):(\d{2})\s+(\d{2})-(\d{2})$", str(x.get("date") or ""))
                 if not mt:
@@ -408,12 +549,14 @@ class FineOps:
                     ts = dt.datetime(int(ym[:4]), mo, dd, hh, mi)
                 except ValueError:
                     continue
-                if not (start_ms <= int(ts.timestamp() * 1000) <= end_ms):
+                if mo != int(ym[5:]) or not (start_ms <= int(report_timestamp(ts) * 1000) <= end_ms):
                     continue
                 n += 1
-                if best is None or x["value"] > best:
-                    best, when = x["value"], x["date"]
-        return {"max": best, "when": when, "n": n, "months": months}
+                if best is None or value > best:
+                    best, when = value, x["date"]
+        if len(errors) == len(months) and months:
+            raise RuntimeError("；".join(errors))
+        return {"max": best, "when": when, "n": n, "months": months, "errors": errors}
 
     # ---- Prometheus ----
     def q(self, expr: str, time: int | None = None, timeout: int = 200) -> list[dict]:
@@ -425,6 +568,8 @@ class FineOps:
         j = self.json_of(st, hdr, body)
         if j.get("status") != "success":
             raise RuntimeError(f"PromQL 失败: {expr[:120]} -> {j.get('error')}")
+        if not isinstance(j.get("data"), dict) or not isinstance(j["data"].get("result"), list):
+            raise RuntimeError("GET /ops/prometheus/api/v1/query: 返回结果结构异常")
         return j["data"]["result"]
 
     def _agg(self, fn, expr, start, end, by=None, step=None):
@@ -444,7 +589,7 @@ class FineOps:
         return self.q(f"max(quantile_over_time({p},({expr})[{dur}s:{step or STEP}]))", time=end)
 
     def one(self, res):
-        return float(res[0]["value"][1]) if res else None
+        return finite_number(res[0]["value"][1]) if res else None
 
 
 def _launch_atrust(path):
@@ -510,7 +655,8 @@ def _atrust_desktop_lnks():
     for d in _desktop_dirs():
         try:
             for f in os.listdir(d):
-                if f.lower().endswith(".lnk") and re.search(r"atrust|sangfor|深信服", f, re.I):
+                if (f.lower().endswith(".lnk") and re.search(r"atrust|sangfor|深信服", f, re.I)
+                        and not _is_atrust_login_helper(f)):
                     out.append(os.path.join(d, f))
         except Exception:
             pass
@@ -581,18 +727,34 @@ def _scan_for_exe(name, roots, max_depth=3):
     return hits
 
 
+def _is_atrust_login_helper(path):
+    """Reject known login-assistant/bootstrapping shortcuts and executables."""
+    name = os.path.basename(str(path or "")).casefold()
+    compact = re.sub(r"[\s_.-]+", "", name)
+    return any(token in compact for token in
+               ("loginassistant", "loginhelper", "logonassistant", "登录助手", "登陆助手", "认证助手"))
+
+
+def _is_atrust_client_executable(path):
+    """Automatic discovery accepts the VPN client/tray executables only."""
+    if not path or _is_atrust_login_helper(path):
+        return False
+    name = os.path.basename(str(path)).casefold()
+    return name in {"atrust.exe", "atrusttray.exe", "sangforvpn.exe", "sangforclient.exe"}
+
+
 def find_atrust(cfg=None, save=True):
     """找一个能拉起 aTrust 的可执行程序；返回 (路径, 来源说明)"""
     cfg = cfg or {}
     cur = (cfg.get("atrust_exe") or "").strip()
-    if cur and os.path.exists(cur):
+    if cur and os.path.exists(cur) and not _is_atrust_login_helper(cur):
         return cur, "已保存的配置"
 
     # ① 桌面快捷方式
     for lnk in _atrust_desktop_lnks():
         tgt, args = _resolve_lnk(lnk)
         cand = _exe_from_text(tgt) or _exe_from_text(args)
-        if cand:
+        if _is_atrust_client_executable(cand):
             if save:
                 _remember_atrust(cand)
             return cand, f"桌面快捷方式（{os.path.basename(lnk)}）"
@@ -600,7 +762,7 @@ def find_atrust(cfg=None, save=True):
     # ② 注册表已安装程序
     for txt in _reg_atrust_texts():
         cand = _exe_from_text(txt)
-        if cand:
+        if _is_atrust_client_executable(cand):
             if save:
                 _remember_atrust(cand)
             return cand, "注册表已安装程序"
@@ -609,7 +771,7 @@ def find_atrust(cfg=None, save=True):
         if os.path.isdir(d):
             for nm in ("aTrustTray.exe", "aTrust.exe"):
                 p = os.path.join(d, nm)
-                if os.path.isfile(p):
+                if os.path.isfile(p) and _is_atrust_client_executable(p):
                     if save:
                         _remember_atrust(p)
                     return p, "注册表安装目录"
@@ -625,7 +787,7 @@ def find_atrust(cfg=None, save=True):
             if save:
                 _remember_atrust(hits[0])
             return hits[0], "常见安装目录扫描"
-    return "", "未找到（可手动点「浏览…」指定）"
+    return "", "未找到 aTrust 客户端（已排除登录助手；可手动点「浏览…」指定客户端程序）"
 
 
 def _remember_atrust(path):
@@ -667,7 +829,7 @@ def env_check_network(cfg, allow_atrust=True):
     wait_s = int(cfg.get("atrust_wait") or 20)
     deadline = time.time() + max(5, wait_s)
     while time.time() < deadline:
-        time.sleep(3)
+        interruptible_wait(3)
         ok2, info2 = _http_probe(f"{host}/ops/decision/login", timeout=6)
         if ok2:
             return True, f"拉起 aTrust 后内网可达（{info2}）"
@@ -769,58 +931,66 @@ def show_edge_window(cfg, bring_to_front=True):
 
 
 def env_check_feishu(cfg, popup_if_logged_out=True, need=False):
-    """飞书登录态检查。返回 (state, msg)：ok / logged_out / unavailable
-    · 登录态正常 → 绝不置顶（窗口保持最小化）
-    · 未登录 → 把窗口恢复到屏幕并置顶，提醒扫码
-    """
-    url = _first_task_url(cfg)
-    if not url:
+    """只对配置中的实际目标检查；返回 (state, msg)，取消向上层传播。"""
+    check_cancelled()
+    tasks = _feishu_tasks_readonly(cfg)
+    task = next((t for t in tasks if t.get("base_url")), None)
+    if not task:
         return "unavailable", "没有配置飞书表格链接"
-    web = cfg.get("feishu_web") or {}
-    port = int(web.get("port") or FEISHU_WEB_PORT)
-    fe = FeishuWeb(web)
+    try:
+        target = _feishu_target(task)
+    except (ValueError, TypeError) as ex:
+        return "unavailable", str(ex)
+    url = target["url"]
+    fe = FeishuWeb(cfg.get("feishu_web") or {})
     launched = False
-    if not fe._cdp_alive():
-        try:
-            _edge_launch(cfg, url, minimized=True)
-        except Exception as ex:            # 数据目录不可写 / 拉不起来 → 说清楚原因
-            return "unavailable", str(ex)
-        launched = True
-        fe._wait_port(25)
     try:
-        fe.connect(url)
-    except Exception as e:
-        return "unavailable", f"浏览器/CDP 不可用：{e}"
-    try:
-        url_now = ""
-        for _ in range(8):                 # 刚启动时页面从 about:blank 开始导航，等它就位
-            url_now = str(fe.page.js("location.href") or "")
-            if "about:blank" not in url_now:
-                break
-            time.sleep(2)
-    except Exception:
-        url_now = ""
-    if "about:blank" in url_now:           # 一直停在 about:blank = 页面没加载出来
-        return ("unavailable",
-                "浏览器页面没加载出来（一直停在空白页）：可能是安全软件拦截或网络未通。"
-                "请手工打开浏览器窗口看一眼能否访问飞书；稍等片刻再点一次「环境检查」")
-    logged_out = ("accounts.feishu.cn" in url_now) or ("/login" in url_now)
-    if not logged_out:
+        if not fe._cdp_alive():
+            fe.ensure_browser(url, minimized=True)
+            launched = True
+        check_cancelled()
         try:
-            fe.wait_params(timeout=25)
-        except Exception as e:
-            logged_out = True
-            url_now = url_now or str(e)
-    if logged_out:
-        if popup_if_logged_out:
-            show_edge_window(cfg, bring_to_front=True)
-            return "logged_out", ("飞书登录态已失效 → 已把浏览器窗口恢复正常大小并置顶，请扫码登录"
-                                  f"（当前页 {url_now[:60]}）")
-        return "logged_out", f"飞书登录态已失效（当前页 {url_now[:60]}）"
-    msg = f"飞书登录态正常（member_id={fe.member_id}，{len(fe.revs)} 张表版本已知）"
-    if launched:
-        msg += "；浏览器已在后台最小化启动"
-    return "ok", msg
+            fe.connect(url)
+        except Cancelled:
+            raise
+        except Exception as ex:
+            if "登录" in str(ex) or "扫码" in str(ex):
+                if popup_if_logged_out:
+                    show_edge_window(cfg, bring_to_front=True)
+                return "logged_out", "飞书登录态已失效，请在专属浏览器中手动扫码登录"
+            raise
+        current = str(fe.page.js("location.href") or "")
+        if "accounts.feishu.cn" in current or "/login" in urllib.parse.urlsplit(current).path:
+            if popup_if_logged_out:
+                show_edge_window(cfg, bring_to_front=True)
+            return "logged_out", "飞书登录态已失效，请在专属浏览器中手动扫码登录"
+        t = dict(task, app=target["app"], table_id=target["table_id"], view_id=target["view_id"])
+        if not fe.goto_table(t, wait=25):
+            error = fe.page_error()
+            if "登录" in error or "扫码" in error:
+                if popup_if_logged_out:
+                    show_edge_window(cfg, bring_to_front=True)
+                return "logged_out", error
+            return "unavailable", error or "未能打开目标租户及表格，请在专属浏览器核对访问权限"
+        error = fe.page_error()
+        if error:
+            return "unavailable", error
+        fe.wait_params(timeout=25, need={target["table_id"]})
+        # 检查成功只说明该目标的会话和页面参数可用，不推断其它租户。
+        msg = "目标表格登录态正常（%s，table=%s）" % (target["host"], target["table_id"])
+        if launched:
+            msg += "；专属浏览器已启动"
+        return "ok", msg
+    except Cancelled:
+        raise
+    except Exception as ex:
+        return "unavailable", "浏览器或目标页面不可用：" + str(ex)
+    finally:
+        if fe.page:
+            try:
+                fe.page.close()
+            except Exception:
+                pass
 
 
 def env_check(cfg, allow_atrust=True, popup_if_logged_out=True, need_feishu=True):
@@ -888,17 +1058,22 @@ def match_metric(row_label):
 def load_pressure_store():
     try:
         with open(PRESSURE_FILE, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
+            result = json.load(fh)
+            if not isinstance(result, dict):
+                raise ValueError("根节点必须是对象")
+            return result
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as ex:
+        raise RuntimeError(f"调度压力累计文件损坏或不可读，请先备份并修复：{PRESSURE_FILE}（{type(ex).__name__}）") from ex
 
 
 def save_pressure_store(store):
     try:
-        with open(PRESSURE_FILE, "w", encoding="utf-8") as fh:
-            json.dump(store, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        atomic_json(PRESSURE_FILE, store)
     except Exception as e:
         log(f"[警告] 调度压力存储保存失败: {e}")
+        raise RuntimeError("调度压力存储保存失败，成功采集的数据尚未落盘") from e
 
 
 # SkyWalking 只保留约 7 天，并发用户峰值必须像调度压力一样按天累计，
@@ -906,28 +1081,30 @@ def save_pressure_store(store):
 def load_usercnt_store():
     try:
         with open(USERCNT_FILE, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
+            result = json.load(fh)
+            if not isinstance(result, dict):
+                raise ValueError("根节点必须是对象")
+            return result
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as ex:
+        raise RuntimeError(f"并发用户累计文件损坏或不可读，请先备份并修复：{USERCNT_FILE}（{type(ex).__name__}）") from ex
 
 
 def save_usercnt_store(store):
     try:
-        with open(USERCNT_FILE, "w", encoding="utf-8") as fh:
-            json.dump(store, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        atomic_json(USERCNT_FILE, store)
     except Exception as e:
         log(f"[警告] 并发用户存储保存失败: {e}")
+        raise RuntimeError("并发用户存储保存失败，成功采集的数据尚未落盘") from e
 
 
 def _as_int(v):
     """调度压力(%)/并发用户数等指标一律取整数（62.3 → 62，四舍五入，不保留小数）"""
     if v is None:
         return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return v
-    return int(round(f))
+    f = finite_number(v)
+    return int(round(f)) if f is not None else None
 
 
 def _store_entry(rec, env):
@@ -943,12 +1120,20 @@ def _store_entry(rec, env):
 
 def store_daily_max(store, day_iso, values: dict, ts: str | None = None):
     """把当天的峰值并入累计（同一天多次采集取最大），并记录采集时刻"""
-    ts = ts or dt.datetime.now().replace(microsecond=0).isoformat()
+    ts = ts or report_datetime(time.time()).replace(microsecond=0).isoformat()
     old = store.get(day_iso) or {}
     day = {}
     for env in ENVS:
+        if isinstance(old.get(env), dict) and old[env].get("samples"):
+            # A legacy caller without timestamps must not erase exact history.
+            day[env] = copy.deepcopy(old[env])
+            candidate = finite_number(values.get(env))
+            previous = (day[env].get("legacy") or {}).get("v")
+            if candidate is not None and (previous is None or candidate >= previous):
+                day[env]["legacy"] = {"v": _as_int(candidate), "t": ts}
+            continue
         ov, ot = _store_entry(old, env)
-        nv = values.get(env)
+        nv = finite_number(values.get(env))
         if nv is None:
             day[env] = {"v": ov, "t": ot} if ov is not None else None
         elif ov is None or float(nv) >= ov:
@@ -971,7 +1156,7 @@ def store_coverage(store, start: dt.datetime, end: dt.datetime, now: dt.datetime
     返回 {env: {"max"(=两层最大值,兼容用), "max_strict", "max_loose", "suspect",
                 "n_days","days","missing":[日期...],"last_t","partial_today"}}
     """
-    now = now or dt.datetime.now()
+    now = now or report_datetime(time.time())
     # 容错：允许传 date（历史调用点传过 date，会 AttributeError）
     if not isinstance(start, dt.datetime):
         start = dt.datetime.combine(start, dt.time())
@@ -986,16 +1171,27 @@ def store_coverage(store, start: dt.datetime, end: dt.datetime, now: dt.datetime
     cov = {}
     for env in ENVS:
         strict, loose, missing, stamps, suspect = [], [], [], [], []
+        observed = peaks.sample_coverage(store, env, start, end)
+        present = set(observed["sample_days"])
+        legacy_count = 0
         for dd in dates:
-            v, t = _store_entry(store.get(dd.isoformat()), env)
+            entry = (store.get(dd.isoformat()) or {}).get(env)
+            if isinstance(entry, dict) and entry.get("samples"):
+                v, t = _store_entry({env: entry.get("legacy")}, env)
+            else:
+                v, t = _store_entry(store.get(dd.isoformat()), env)
             if v is None:
-                missing.append(dd)
+                if dd.isoformat() not in present: missing.append(dd)
                 continue
+            present.add(dd.isoformat())
+            legacy_count += 1
             t0 = None
             if t:
                 stamps.append((t, dd))
                 try:
                     t0 = dt.datetime.fromisoformat(t)
+                    if t0.tzinfo is not None:
+                        t0 = t0.astimezone(REPORT_TZ).replace(tzinfo=None)
                 except ValueError:
                     t0 = None
             # 24h 窗口完全落在区间内 → 同口径；否则（含无采集时刻的旧记录）算可疑
@@ -1004,12 +1200,17 @@ def store_coverage(store, start: dt.datetime, end: dt.datetime, now: dt.datetime
             else:
                 loose.append(v)
                 suspect.append((dd, v, t))
+        if observed["max"] is not None:
+            strict.append(observed["max"])
         allv = strict + loose
         last_t = max(stamps)[0] if stamps else None
         partial_today = False
         if dates and dates[-1] == now.date() and last_t:
             try:
-                if dt.datetime.fromisoformat(last_t) < end:
+                latest = dt.datetime.fromisoformat(last_t)
+                if latest.tzinfo is not None:
+                    latest = latest.astimezone(REPORT_TZ).replace(tzinfo=None)
+                if latest < end:
                     partial_today = True
             except ValueError:
                 pass
@@ -1017,9 +1218,12 @@ def store_coverage(store, start: dt.datetime, end: dt.datetime, now: dt.datetime
                     "max_strict": max(strict) if strict else None,
                     "max_loose": max(loose) if loose else None,
                     "suspect": suspect,
-                    "n_days": len(allv), "days": len(dates),
+                    "n_days": len(present), "days": len(dates),
                     "missing": missing, "last_t": last_t,
-                    "partial_today": partial_today}
+                    "partial_today": partial_today,
+                    "observed": observed, "legacy_records": legacy_count,
+                    "coverage_complete": observed["complete"],
+                    "range_start": observed["first"], "range_end": observed["last"]}
     return cov
 
 
@@ -1039,68 +1243,132 @@ def pressure_from_store(store, start: dt.datetime, end: dt.datetime):
     return {e: cov[e]["max"] for e in ENVS}
 
 
-def collect_daily(fo: FineOps, cfg: dict | None = None):
-    """采集今天能看到的最近 24h 调度压力/并发用户峰值，按天累计；配置了飞书则同步登记巡检"""
+class DailyResult(dict):
+    """Keep the existing per-environment pressure mapping for older callers."""
+    def __init__(self, pressures, failures):
+        super().__init__(pressures)
+        self.failures = tuple(redact(detail) for detail in failures)
+
+
+def collect_daily(fo: FineOps, cfg: dict | None = None) -> DailyResult:
+    """Persist actual source timestamps, split at Beijing midnight, retain partial success."""
     cfg = cfg or load_config()
-    today = dt.date.today()
-    rec = {}
+    check_cancelled()
+    store, ust = load_pressure_store(), load_usercnt_store()
+    now = report_datetime(time.time())
+    now_ms = int(report_timestamp(now) * 1000)
+    ts = peaks.iso(now_ms)
+    plan = peak_schedule.settings(cfg)
+    failures, valid, rec = [], 0, {}
     for env, ecfg in ENVS.items():
-        mx, n, t0, t1 = fo.schedule_pressure(ecfg["group"])
-        rec[env] = mx
-        log(f"  [调度压力/{env}] 24h 内 {n} 点，峰值={mx}%")
-    store = load_pressure_store()
-    ts = dt.datetime.now().replace(microsecond=0).isoformat()
-    merged = store_daily_max(store, today.isoformat(), rec, ts=ts)
+        for name, target, fetch, tolerance in (
+            ("调度压力", store, lambda: fo.schedule_pressure(ecfg["group"]), 300),
+            ("并发用户", ust, lambda: fo.user_count_peak(ecfg["group"],
+                now_ms - plan["lookback_hours"] * 3600000, now_ms), peaks.USER_GAP_SECONDS)):
+            check_cancelled()
+            try:
+                info = fetch()
+                raw = getattr(info, "samples", []) if name == "调度压力" else info.get("samples", [])
+                hours = 24 if name == "调度压力" else plan["lookback_hours"]
+                points = [p for p in peaks.samples(raw) if now_ms - hours * 3600000 <= p[0] <= now_ms]
+                value = finite_number(info[0] if name == "调度压力" else info.get("max"))
+                if points:
+                    peaks.merge_samples(target, env, points, ts, tolerance)
+                    valid += 1
+                    log(f"[峰值统计/{name}/{env}] {peaks.iso(points[0][0])} 至 {peaks.iso(points[-1][0])}，"
+                        f"{len(points)} 个采样；按北京时间分日去重保存")
+                elif value is not None and not raw:
+                    # Compatibility with older adapters: never invent a coverage interval.
+                    store_daily_max(target, now.date().isoformat(), {env: value}, ts=ts)
+                    failures.append(f"{name}/{env}: 未返回有效时间点，仅保留旧式峰值，覆盖未核实")
+                    log("[峰值统计] " + failures[-1])
+                    valid += 1
+                else:
+                    failures.append(f"{name}/{env}: 无有效采样，未按零值记录")
+                    log("[峰值统计] " + failures[-1])
+                if name == "调度压力":
+                    rec[env] = value
+            except TaskCancelled:
+                raise
+            except Exception as ex:
+                failures.append(f"{name}/{env}: {redact(ex)}")
+                log("[峰值统计] " + failures[-1])
+                if name == "调度压力": rec[env] = None
+    check_cancelled()
+    if not valid:
+        raise RuntimeError("峰值统计全部来源无有效数据；未修改累计文件。" + "；".join(failures))
     save_pressure_store(store)
-    log(f"[调度压力] 已记录 {today}（采集于 {ts[11:16]}）: {merged}")
-
-    # 并发用户峰值（SkyWalking，仅约 7 天留存）——同样按天累计
-    now = dt.datetime.now()
-    ust = load_usercnt_store()
-    urec = {}
-    for env, ecfg in ENVS.items():
-        try:
-            info = fo.user_count_peak(ecfg["group"],
-                                      int((now - dt.timedelta(days=1)).timestamp()) * 1000,
-                                      int(now.timestamp()) * 1000)
-            urec[env] = info.get("max")
-            log(f"  [并发用户/{env}] 24h 峰值={urec[env]}（{info.get('when')}）")
-        except Exception as ex:
-            urec[env] = None
-            log(f"  [并发用户/{env}] 采集失败: {ex}")
-    umerged = store_daily_max(ust, today.isoformat(), urec, ts=ts)
     save_usercnt_store(ust)
-    log(f"[并发用户] 已记录 {today}（采集于 {ts[11:16]}）: {umerged}")
-
-    if cfg.get("feishu_enable"):
-        try:
-            log("[飞书] 登记巡检记录（网页模式）...")
-            n = push_inspection_web(cfg, today, merged)
-            log(f"[飞书] 登记完成（{n} 条）")
-        except Exception as ex:
-            log(f"[飞书] 登记失败（不影响调度压力采集）: {ex}")
-    return merged
+    log(f"[峰值统计] 已保存，{len(failures)} 个来源需核对；失败不覆盖已有数据")
+    # Scheduled failures must return nonzero so Windows can retry; successful sources are durable.
+    if failures and cfg.get("_scheduled_run"):
+        raise RuntimeError("定时统计部分失败，已保存成功来源，等待有限重试：" + "；".join(failures))
+    return DailyResult(rec, failures)
 
 
 # ============================== 采集 ==============================
 def collect(fo: FineOps, start: int, end: int, conc: dict, cpu_window: str, gc_pct: float,
             pressure_from_daily=True) -> dict:
+    check_cancelled()
+    if end <= start:
+        raise ValueError("统计结束时间必须晚于开始时间")
+    if not re.fullmatch(r"[1-9][0-9]*[smhd]", str(cpu_window)):
+        raise ValueError("CPU 平滑窗口格式无效（例如 5m）")
+    if finite_number(gc_pct) is None or not 0 <= gc_pct <= 1:
+        raise ValueError("GC 分位数必须在 0 到 1 之间")
+    for env, ecfg in ENVS.items():
+        if finite_number(conc.get(env, ecfg["conc_limit"])) is None or float(conc.get(env, ecfg["conc_limit"])) <= 0:
+            raise ValueError(f"{env} 并发承载上限必须大于零")
     global CPU_WINDOW, GC_PCT
     CPU_WINDOW, GC_PCT = cpu_window, gc_pct
-    data = {"servers": {}, "apps": {e: {} for e in ENVS}}
+    data = {"servers": {}, "apps": {e: {} for e in ENVS}, "issues": [],
+            "metadata": {"start": start, "end": end, "timezone": "Asia/Shanghai (UTC+08:00)",
+                         "prometheus_step": STEP, "cpu_window": cpu_window,
+                         "gc_percentile": gc_pct, "gc_step": "2m"}}
+
+    def attempt(label, fn, default=None):
+        check_cancelled()
+        try:
+            result = fn()
+            check_cancelled()
+            return result, None
+        except TaskCancelled:
+            raise
+        except Exception as ex:
+            reason = f"{label}: {ex}"
+            data["issues"].append(reason)
+            log(f"[采集失败] {reason}")
+            return default, reason
+
+    def instance_values(rows):
+        result = {}
+        for row in rows:
+            instance = str(row["metric"]["instance"])
+            ip = instance if instance in SERVER_ENV else instance.split(":")[0]
+            value = finite_number(row["value"][1])
+            if value is not None:
+                result[ip] = max(value, result.get(ip, value))
+        return result
 
     for env in ENVS:
         for key, expr in server_metrics(env, cpu_window).items():
-            pk = {r["metric"]["instance"]: float(r["value"][1]) for r in fo.peak_by(expr, start, end)}
-            av = {r["metric"]["instance"]: float(r["value"][1]) for r in fo.mean_by(expr, start, end)}
+            label = f"Prometheus/{env}/{key}"
+            pk, pk_error = attempt(label + "/peak", lambda: instance_values(fo.peak_by(expr, start, end)), {})
+            av, av_error = attempt(label + "/avg", lambda: instance_values(fo.mean_by(expr, start, end)), {})
             for ip, e2 in SERVER_ENV.items():
                 if e2 != env:
                     continue
-                data["servers"].setdefault(ip, {})[key] = {"peak": pk.get(ip), "avg": av.get(ip)}
+                peak, avg = pk.get(ip), av.get(ip)
+                status = "ok" if peak is not None and avg is not None else ("error" if pk_error or av_error else "missing")
+                if status != "ok" and (peak is not None or avg is not None):
+                    status = "partial"
+                data["servers"].setdefault(ip, {})[key] = {"peak": peak, "avg": avg,
+                    "status": status, "source": label, "unit": "%", "query": expr,
+                    "reason": "; ".join(x for x in (pk_error, av_error) if x) or ("" if status == "ok" else "该节点缺少有效采样")}
 
-    dt_start, dt_end = dt.datetime.fromtimestamp(start), dt.datetime.fromtimestamp(end)
-    pstore = load_pressure_store() if pressure_from_daily else {}
-    ustore = load_usercnt_store() if pressure_from_daily else {}
+    dt_start, dt_end = report_datetime(start), report_datetime(end)
+    pstore, pstore_error = attempt("本地日累计/调度压力", load_pressure_store, {}) if pressure_from_daily else ({}, None)
+    ustore, ustore_error = attempt("本地日累计/并发用户", load_usercnt_store, {}) if pressure_from_daily else ({}, None)
     # 覆盖度体检：不是「有没有记录」，而是「记录能否完整覆盖统计区间」
     pcov = store_coverage(pstore, dt_start, dt_end)
     ucov = store_coverage(ustore, dt_start, dt_end)
@@ -1111,6 +1379,13 @@ def collect(fo: FineOps, start: int, end: int, conc: dict, cpu_window: str, gc_p
     def cov_note(cov_env):
         """把覆盖缺陷拼成一句人话（没缺陷返回空串）"""
         bits = []
+        observed = cov_env["observed"]
+        if observed["samples"]:
+            bits.append(f"本机有效采样 {observed['first']} 至 {observed['last']}，{observed['samples']} 点")
+            if observed["gaps"]:
+                bits.append(f"{len(observed['gaps'])} 段采样覆盖缺口（约 {observed['missing_seconds']/3600:.2f} 小时）")
+        if cov_env["legacy_records"]:
+            bits.append("含旧式累计：时间范围未核实，不代表完整覆盖")
         miss = cov_env["missing"]
         if miss:
             head = "、".join(f"{d:%m-%d}" for d in miss[:6])
@@ -1148,24 +1423,41 @@ def collect(fo: FineOps, start: int, end: int, conc: dict, cpu_window: str, gc_p
 
     for env, cfg in ENVS.items():
         app = cfg["app"]
-        limit = conc.get(env, cfg["conc_limit"])
+        limit = float(conc.get(env, cfg["conc_limit"]))
         for label, _key, kind, tpl in APP_METRICS:
+            check_cancelled()
+            issue_start = len(data["issues"])
+            src, note, notes, expr = "Prometheus", "", [], None
             if kind == "sched_pressure":
+                coverage_partial = False
+                if pstore_error:
+                    data["issues"].append(pstore_error)
                 cov = pcov[env]
                 rt_mx = None
-                if rt_full_window:            # 仅当统计区间完整包含最近24h，接口值才是同口径
-                    rt_mx, n, _t0, _t1 = fo.schedule_pressure(cfg["group"])
-                    log(f"  [调度压力/{env}] 最近24h 接口 {n} 点，峰值={rt_mx}%")
+                online, _error = attempt(f"decision-ops/{env}/调度压力",
+                    lambda: fo.schedule_pressure(cfg["group"]), (None, 0, None, None))
+                raw = getattr(online, "samples", [])
+                if raw:
+                    selected = [p for p in raw if start*1000 <= p[0] <= end*1000]
+                    combined = copy.deepcopy(pstore)
+                    peaks.merge_samples(combined, env, selected, peaks.iso(int(now_ts*1000)), 300)
+                    cov = store_coverage(combined, dt_start, dt_end)[env]
+                    rt_mx = max((v for _, v in selected), default=None)
+                    log(f"[调度压力/{env}] 在线采样裁剪至统计期，{len(selected)} 点，峰值={rt_mx}")
+                elif rt_full_window:
+                    rt_mx = finite_number(online[0])
+                    log(f"[调度压力/{env}] 旧适配器最近24h峰值={rt_mx}，覆盖未核实")
                 mx, src, notes = pick_value(cov, [("最近24h接口", rt_mx)])
                 note = cov_note(cov)
+                coverage_partial = not cov["coverage_complete"]
                 if mx is None:
                     v = None
                     log(f"  [调度压力/{env}] ⚠ 取不到数据（{note or '无累计记录、接口也未返回'}）")
                 else:
                     v = mx / 100.0
                     # 统计期已过去且没拿到同口径值（只有跨边界累计/无数据）→ 默认留空，避免错值
-                    if src == "日累计(跨边界)" and dt_end < dt.datetime.fromtimestamp(now_ts - 86400):
-                        if cfg.get("stale_pressure_fill"):
+                    if src == "日累计(跨边界)" and dt_end < report_datetime(now_ts - 86400):
+                        if getattr(fo, "cfg", {}).get("stale_pressure_fill"):
                             log(f"  [调度压力/{env}] 峰值={mx}%（{src}，已按配置保留）"
                                 + ("；" + note if note else "") + ("；" + "；".join(notes) if notes else ""))
                         else:
@@ -1178,46 +1470,79 @@ def collect(fo: FineOps, start: int, end: int, conc: dict, cpu_window: str, gc_p
                             + (f"；{note}" if note else "")
                             + ("；" + "；".join(notes) if notes else ""))
             elif kind == "concurrent":
+                if ustore_error:
+                    data["issues"].append(ustore_error)
                 cov = ucov[env]
-                info = fo.user_count_peak(cfg["group"], start * 1000, end * 1000)
-                hist = fo.user_count_peak_history(cfg["group"], start * 1000, end * 1000)
-                mx, src, notes = pick_value(cov, [("实时", info.get("max")),
-                                                  ("历史分析", hist.get("max"))])
-                note = cov_note(cov)
+                info, _error = attempt(f"SkyWalking/{env}/实时并发",
+                    lambda: fo.user_count_peak(cfg["group"], start * 1000, end * 1000), {})
+                hist, _error = attempt(f"SkyWalking/{env}/历史并发",
+                    lambda: fo.user_count_peak_history(cfg["group"], start * 1000, end * 1000), {})
+                for error in hist.get("errors", []):
+                    issue = f"SkyWalking/{env}/{error}"
+                    data["issues"].append(issue)
+                    log(f"[采集失败] {issue}")
+                raw = info.get("samples") or []
+                selected = [p for p in peaks.samples(raw) if start*1000 <= p[0] <= end*1000]
+                online_max = max((p[1] for p in selected), default=None) if raw else finite_number(info.get("max"))
+                hist_max = finite_number(hist.get("max"))
+                mx, src, notes = pick_value(cov, [("实时", online_max), ("历史分析", hist_max)])
+                observed = peaks.sample_coverage(ustore, env, dt_start, dt_end, online_users=selected)
+                coverage_partial = not observed["complete"]
+                if observed["samples"]:
+                    note = (f"实时与本机合并采样 {observed['first']} 至 {observed['last']}，"
+                            f"{observed['samples']} 点")
+                    gaps = observed["gaps"]
+                    if gaps:
+                        notes.append(f"{len(gaps)} 段采样覆盖缺口，首段 {gaps[0][0]} 至 {gaps[0][1]}")
+                    elif coverage_partial:
+                        notes.append("只有一个有效时间点，无法确认完整覆盖")
+                else:
+                    note = "无有效时间点，无法确认统计区间覆盖"
+                if coverage_partial and hist_max is not None:
+                    notes.append("历史分析为 3 小时粒度，无法补齐采样缺口")
+                if src and src.startswith("日累计") and cov["legacy_records"] and mx != cov["observed"]["max"]:
+                    coverage_partial = True
+                    notes.append("采用旧式累计峰值，时间范围未核实")
                 if mx is None:
                     v = None
-                    log(f"  [并发用户/{env}] ⚠ 该区间取不到数据（累计/实时/历史分析都为空）："
-                        f"{dt_start:%m-%d}~{dt_end:%m-%d}。"
-                        f"开启「每日自动采集」后本项会自动累计，后续周报不会再缺。")
+                    log(f"  [并发用户/{env}] 该区间无有效数据，{note}")
                 else:
                     v = mx / limit
-                    extra = ""
-                    if src == "实时" and info.get("clamped"):
-                        f0 = dt.datetime.fromtimestamp(info["first_ms"] / 1000)
-                        extra = (f"；区间内 {dt_start:%m-%d}~"
-                                 f"{f0 - dt.timedelta(minutes=1):%m-%d} 超实时留存期，"
-                                 f"该段由历史分析接口覆盖（3 小时粒度）")
-                    log(f"  [并发用户/{env}] 峰值={mx}（{src}："
-                        f"{info.get('when') if src == '实时' else hist.get('when') or info.get('when')}）"
-                        f"÷ {limit}" + (f"；{note}" if note else "")
-                        + ("；" + "；".join(notes) if notes else "") + extra)
+                    log(f"  [并发用户/{env}] 峰值={mx}（{src}）÷ {limit}；{note}"
+                        + ("；" + "；".join(notes) if notes else ""))
             elif kind == "gc":
-                expr = tpl.format(app=f'{{target_belong_app="{app}"}}')
-                v = fo.one(fo.pct(expr, start, end, gc_pct, step="2m"))
+                expr = tpl.replace("{app}", f'{{target_belong_app="{app}"}}')
+                v, _error = attempt(f"Prometheus/{env}/{label}", lambda: fo.one(fo.pct(expr, start, end, gc_pct, step="2m")))
             else:
-                expr = tpl.format(app=f'{{target_belong_app="{app}"}}')
-                v = fo.one(fo.peak_by(expr, start, end, by=None))
-            data["apps"][env][label] = {"kind": kind, "peak": v}
+                expr = tpl.replace("{app}", f'{{target_belong_app="{app}"}}')
+                v, _error = attempt(f"Prometheus/{env}/{label}", lambda: fo.one(fo.peak_by(expr, start, end, by=None)))
+            v = finite_number(v)
+            errors = data["issues"][issue_start:]
+            reason = "；".join(errors + ([note] if note else []) + notes)
+            if v is None and not errors:
+                reason = reason or "该统计区间无有效采样"
+            partial = bool(errors) or src == "日累计(跨边界)" or (kind in ("sched_pressure", "concurrent") and coverage_partial)
+            data["apps"][env][label] = {"kind": kind, "peak": v,
+                "status": ("partial" if partial else "ok") if v is not None else ("error" if errors else "missing"),
+                "source": src or ("decision-ops/日累计" if kind == "sched_pressure" else "SkyWalking/日累计"),
+                "reason": reason, "query": expr, "unit": "s" if kind == "gc" else "ratio"}
+    check_cancelled()
+    missing = sum(m["status"] != "ok" for values in data["servers"].values() for m in values.values())
+    missing += sum(m["status"] != "ok" for values in data["apps"].values() for m in values.values())
+    data["metadata"]["incomplete_metrics"] = missing
+    if missing:
+        log(f"[采集] {missing} 项数据缺失、失败或覆盖不完整，请在结果预览中检查来源与原因；未按零值代替")
     return data
 
 
 # ============================== 阈值 ==============================
 def _nums(text):
-    return [float(x) for x in re.findall(r'>\s*([\d.]+)', str(text))]
+    text = str(text).replace('＞', '>').replace('％', '%')
+    return [float(x) for x in re.findall(r'>\s*(\d+(?:\.\d+)?)', text)]
 
 
 def _norm(text, nums):
-    return [n / 100 for n in nums] if '%' in str(text) else nums
+    return [n / 100 for n in nums] if any(c in str(text) for c in ('%', '％')) else nums
 
 
 def parse_header_rule(text):
@@ -1225,7 +1550,7 @@ def parse_header_rule(text):
         return [], None
     nums = _norm(text, _nums(text))
     if len(nums) >= 2:
-        return nums[:2], ("and" if '&' in str(text) else "or")
+        return nums[:2], ("and" if any(c in str(text) for c in ('&', '且', '并且')) else "or")
     if len(nums) == 1:
         return nums, "single"
     return [], None
@@ -1238,198 +1563,474 @@ def parse_note(text):
     return (nums[0] if len(nums) > 0 else None), (nums[1] if len(nums) > 1 else None)
 
 
-def read_thresholds(ws) -> dict:
-    header = {str(c): ws.cell(row=3, column=c).value for c in range(7, 15)}
-    notes = {}
-    for r in range(14, 25):
-        entry = match_metric(ws.cell(row=r, column=1).value)
+def _template_layout(ws):
+    """Locate rows by their labels; column meanings stay compatible with existing templates."""
+    from fineops_runtime import check_cancelled
+    check_cancelled()
+    header_candidates = []
+    for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, 200), min_col=7, max_col=14):
+        texts = [str(c.value or '') for c in row]
+        if ('CPU' in texts[0].upper() and 'CPU' in texts[1].upper()
+                and '内存' in texts[2] and '内存' in texts[3]):
+            header_candidates.append(row[0].row)
+    if len(header_candidates) != 1:
+        raise ValueError('模板需要唯一的服务器阈值表头（G/H: CPU，I/J: 内存，K~N: 磁盘/Inode）')
+    header_row = header_candidates[0]
+    servers, apps, warnings = {}, {}, []
+    for row in ws.iter_rows(min_row=header_row + 1, max_col=1):
+        check_cancelled()
+        text = str(row[0].value or '').strip()
+        ip_match = re.fullmatch(r'.*?\b((?:\d{1,3}\.){3}\d{1,3})\b.*?', text)
+        if ip_match and all(int(p) <= 255 for p in ip_match.group(1).split('.')):
+            ip = ip_match.group(1)
+            if ip in servers:
+                raise ValueError(f'模板重复服务器 {ip}：A{servers[ip]}、{row[0].coordinate}')
+            servers[ip] = row[0].row
+        if not text or text.startswith(('本周', '服务器小结', '应用小结')):
+            continue
+        entry = match_metric(text)
         if entry:
-            notes[entry[0]] = [ws.cell(row=r, column=5).value, ws.cell(row=r, column=9).value]
-    return {"header": header, "notes": notes}
+            canon = entry[0]
+            if canon in apps:
+                raise ValueError(f'模板重复指标 {canon}：A{apps[canon]}、{row[0].coordinate}')
+            apps[canon] = row[0].row
+    if not servers:
+        raise ValueError('模板未找到服务器 IP 行（A 列）')
+    if not apps:
+        raise ValueError('模板未找到应用指标行（A 列）')
+    for c in range(7, 15):
+        if not parse_header_rule(ws.cell(header_row, c).value)[0]:
+            raise ValueError(f'阈值无法识别：{ws.cell(header_row, c).coordinate}，请使用 >70% 等格式')
+    for canon, row in apps.items():
+        for c in (5, 9):
+            if parse_note(ws.cell(row, c).value)[0] is None:
+                warnings.append(f'{ws.cell(row, c).coordinate}（{canon}）未设置可识别预警阈值，将标记“未设置”')
+    missing = [ip for ip in SERVER_ENV if ip not in servers]
+    if missing:
+        warnings.append('模板没有这些服务器的行：' + '、'.join(missing))
+    missing_apps = [entry[0] for entry in APP_METRICS if entry[0] not in apps]
+    if missing_apps:
+        warnings.append('模板没有这些指标的行：' + '、'.join(missing_apps))
+    # Refuse to destroy formulas or merged cells in value/status positions.
+    targets = [(r, c) for r in servers.values() for c in range(2, 15)]
+    targets += [(r, c) for r in apps.values() for c in (2, 3, 4, 6, 7, 8)]
+    for r, c in targets:
+        cell = ws.cell(r, c)
+        if cell.data_type == 'f' or cell.__class__.__name__ == 'MergedCell':
+            raise ValueError(f'模板数据位置 {cell.coordinate} 是公式或合并单元格，已停止以保护模板')
+    app_first = min(apps.values())
+    app_summary = app_first - 2
+    for merged in ws.merged_cells.ranges:
+        if (merged.min_col == 1 and merged.max_col >= 9 and merged.min_row == merged.max_row
+                and max(servers.values()) < merged.min_row < app_first):
+            text = str(ws.cell(merged.min_row, 1).value or '')
+            if text.startswith(('本周', '已采集', '应用小结')) or merged.min_row == app_first - 2:
+                app_summary = merged.min_row
+    return {'header_row': header_row, 'server_rows': servers, 'app_rows': apps,
+            'server_summary_row': header_row - 1, 'app_summary_row': app_summary,
+            'warnings': warnings}
+
+
+def read_thresholds(ws) -> dict:
+    layout = _template_layout(ws)
+    header = {str(c): ws.cell(layout['header_row'], c).value for c in range(7, 15)}
+    notes = {canon: [ws.cell(r, 5).value, ws.cell(r, 9).value]
+             for canon, r in layout['app_rows'].items()}
+    return {'header': header, 'notes': notes}
 
 
 def apply_thresholds(ws, t: dict):
-    for c, v in (t.get("header") or {}).items():
-        try:
-            ws.cell(row=3, column=int(c)).value = v
-        except Exception:
-            pass
-    for r in range(14, 25):
-        entry = match_metric(ws.cell(row=r, column=1).value)
-        if not entry:
-            continue
-        pair = (t.get("notes") or {}).get(entry[0])
+    layout = _template_layout(ws)
+    for c, value in (t.get('header') or {}).items():
+        if str(c) not in {str(i) for i in range(7, 15)}:
+            raise ValueError(f'阈值快照含不支持的表头列：{c}')
+        cell = ws.cell(layout['header_row'], int(c))
+        if cell.data_type == 'f' or cell.__class__.__name__ == 'MergedCell':
+            raise ValueError(f'阈值位置 {cell.coordinate} 是公式或合并单元格，不能沿用快照')
+        cell.value = value
+    for canon, row in layout['app_rows'].items():
+        pair = (t.get('notes') or {}).get(canon)
         if isinstance(pair, list) and len(pair) == 2:
-            ws.cell(row=r, column=5).value = pair[0]
-            ws.cell(row=r, column=9).value = pair[1]
+            for c in (5, 9):
+                cell = ws.cell(row, c)
+                if cell.data_type == 'f' or cell.__class__.__name__ == 'MergedCell':
+                    raise ValueError(f'阈值位置 {cell.coordinate} 是公式或合并单元格，不能沿用快照')
+            ws.cell(row, 5).value, ws.cell(row, 9).value = pair
+    _template_layout(ws)  # Validate the resulting thresholds before collecting/writing.
 
 
 def load_saved_thresholds():
     try:
-        with open(THRESH_FILE, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
+        with open(THRESH_FILE, encoding='utf-8') as fh:
+            value = json.load(fh)
+        if not isinstance(value, dict):
+            raise ValueError('快照应为 JSON 对象')
+        return value
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError) as exc:
+        log(f'[警告] 阈值快照无法读取，使用模板阈值：{exc}')
         return None
 
 
 def save_thresholds(t: dict):
+    tmp = None
     try:
-        with open(THRESH_FILE, "w", encoding="utf-8") as fh:
+        fd, tmp = tempfile.mkstemp(prefix='.thresholds-', suffix='.tmp', dir=os.path.dirname(THRESH_FILE))
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
             json.dump(t, fh, ensure_ascii=False, indent=2)
-    except Exception as e:
-        log(f"[提示] 阈值快照保存失败: {e}")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, THRESH_FILE)
+    except (OSError, ValueError) as exc:
+        log(f'[警告] 阈值快照保存失败: {exc}')
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _brief(t: dict) -> str:
-    h = (t or {}).get("header") or {}
-    return " ; ".join(str(h.get(str(c))).replace("\n", " ") for c in (7, 9, 11, 13))
+    h = (t or {}).get('header') or {}
+    return ' ; '.join(str(h.get(str(c))).replace('\n', ' ') for c in (7, 9, 11, 13))
+
+
+def _finite_number(value):
+    import math
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def judge(v, warn):
-    if v is None or warn is None:
-        return "否"
-    return "是" if v > warn else "否"
+    v, warn = _finite_number(v), _finite_number(warn)
+    if v is None:
+        return '数据缺失'
+    if warn is None:
+        return '未设置'
+    return '是' if v > warn else '否'
+
+
+def _judge_server(avg, peak, rule):
+    thresholds, mode = rule
+    if not thresholds:
+        return '未设置'
+    avg, peak = _finite_number(avg), _finite_number(peak)
+    if peak is None or (len(thresholds) == 2 and avg is None):
+        return '数据缺失'
+    if len(thresholds) == 1:
+        hit = peak / 100 > thresholds[0]
+    else:
+        hits = (avg / 100 > thresholds[0], peak / 100 > thresholds[1])
+        hit = all(hits) if mode == 'and' else any(hits)
+    return '是' if hit else '否'
+
+
+def _open_report_template(src, expected_signature=None):
+    import zipfile
+    if load_workbook is None:
+        raise RuntimeError('缺少 openpyxl，请安装运行依赖')
+    if not src or os.path.splitext(src)[1].lower() != '.xlsx':
+        raise ValueError('请选择 .xlsx 周报模板（不支持 .xls 或带宏文件）')
+    if not os.path.isfile(src):
+        raise ValueError(f'模板文件不存在：{src}')
+    try:
+        # Verify and parse the same snapshot even if Excel replaces the path concurrently.
+        with open(src, 'rb') as stream:
+            content = stream.read()
+            stat = os.fstat(stream.fileno())
+        signature = [len(content), stat.st_mtime_ns, hashlib.sha256(content).hexdigest()]
+        if expected_signature is not None and list(expected_signature) != signature:
+            raise ValueError('模板在预览后已被修改，请重新预检并采集预览后生成周报')
+        snapshot = io.BytesIO(content)
+        with zipfile.ZipFile(snapshot) as archive:
+            unsupported = [name for name in archive.namelist() if name.startswith(
+                ('xl/slicers/', 'xl/slicerCaches/', 'xl/activeX/', 'xl/ctrlProps/',
+                 'xl/embeddings/', 'xl/threadedComments/', 'customXml/'))]
+            if unsupported:
+                raise ValueError('模板包含 openpyxl 不能可靠保留的高级对象：' + '、'.join(unsupported[:3]))
+            if any(name.startswith('xl/media/') for name in archive.namelist()):
+                try:
+                    import PIL.Image
+                except ImportError as exc:
+                    raise ValueError('模板含图片，当前环境缺少 Pillow；请安装完整依赖以保留图片') from exc
+        snapshot.seek(0)
+        wb = load_workbook(snapshot, data_only=False, keep_links=True)
+    except Exception as exc:
+        raise ValueError(f'无法读取 Excel 模板，请检查文件是否损坏或被独占：{src}（{exc}）') from exc
+    if SHEET not in wb.sheetnames:
+        wb.close()
+        raise ValueError(f'模板缺少“{SHEET}”工作表，现有工作表：' + '、'.join(wb.sheetnames))
+    return wb, signature
+
+
+def validate_template(src):
+    """Read-only preflight. No network access and no file writes."""
+    wb, signature = _open_report_template(src)
+    try:
+        layout = _template_layout(wb[SHEET])
+        return dict(layout, sheet=SHEET, source=os.path.abspath(src),
+                    thresholds=read_thresholds(wb[SHEET]), template_signature=signature)
+    finally:
+        wb.close()
+
+
+def _report_plan(ws, data, conc=None):
+    layout = _template_layout(ws)
+    warnings, rows, writes = list(layout['warnings']), [], []
+    warnings.extend(str(issue) for issue in (data.get('issues') or []))
+    server_alerts, app_alerts = [], []
+    server_missing = app_missing = app_unconfigured = server_partial = app_partial = 0
+    hdr = {c: parse_header_rule(ws.cell(layout['header_row'], c).value) for c in range(7, 15)}
+    for ip, row in layout['server_rows'].items():
+        from fineops_runtime import check_cancelled
+        check_cancelled()
+        record = (data.get('servers') or {}).get(ip) or {}
+        specs = (('cpu', 'CPU', (2,), 7, 8), ('mem', '内存', (3,), 9, 10),
+                 ('disk', '数据/系统目录', (4, 5), 11, 12), ('inode', 'Inode', (6,), 13, 14))
+        for key, name, value_cols, warn_col, scale_col in specs:
+            item = record.get(key) or {}
+            peak, avg = _finite_number(item.get('peak')), _finite_number(item.get('avg'))
+            warn = _judge_server(avg, peak, hdr[warn_col])
+            scale = _judge_server(avg, peak, hdr[scale_col])
+            if peak is None or '数据缺失' in (warn, scale):
+                server_missing += 1
+            if item.get('status') == 'partial':
+                server_partial += 1
+                warnings.append(f'{ip} {name} 为部分数据：{item.get("reason") or "覆盖不完整"}；不能据此认定整期正常')
+            for col in value_cols:
+                writes.append((row, col, round(peak, 1) if peak is not None else None, None))
+            writes.extend(((row, warn_col, warn, 'status'), (row, scale_col, scale, 'status')))
+            if warn == '是':
+                server_alerts.append(f'{ip} {name}')
+            if scale == '是':
+                server_alerts.append(f'{ip} {name}扩容')
+            basis = '；'.join(str(ws.cell(layout['header_row'], c).value).replace('\n', ' ')
+                             for c in (warn_col, scale_col))
+            rows.append({'section': '服务器', 'target': ip, 'metric': name, 'value': peak, 'avg': avg,
+                         'unit': '%', 'warn': warn, 'scale': scale, 'basis': basis,
+                         'status': item.get('status') or ('数据缺失' if peak is None else '已采集'),
+                         'source': item.get('source') or 'Prometheus',
+                         'error': item.get('error') or '',
+                         'reason': item.get('reason') or item.get('error') or '',
+                         'query': item.get('query') or '',
+                         'cell': ' / '.join(ws.cell(row, c).coordinate for c in value_cols),
+                         'warn_cell': ws.cell(row, warn_col).coordinate,
+                         'scale_cell': ws.cell(row, scale_col).coordinate})
+    for canon, row in layout['app_rows'].items():
+        entry = next(entry for entry in APP_METRICS if entry[0] == canon)
+        kind = entry[2]
+        for env, col_value, col_warn, col_scale, col_note in (('BI', 2, 3, 4, 5), ('FR', 6, 7, 8, 9)):
+            item = ((data.get('apps') or {}).get(env) or {}).get(canon) or {}
+            value = _finite_number(item.get('peak'))
+            note = ws.cell(row, col_note).value
+            warn_threshold, scale_threshold = parse_note(note)
+            warn, scale = judge(value, warn_threshold), judge(value, scale_threshold)
+            if value is None:
+                app_missing += 1
+            if item.get('status') == 'partial':
+                app_partial += 1
+                warnings.append(f'{env} {canon} 为部分数据：{item.get("reason") or "覆盖不完整"}；不能据此认定整期正常')
+            if warn_threshold is None:
+                app_unconfigured += 1
+            excel_value = None if value is None else (f'{value:.2f}s' if kind == 'gc' else round(value, 4))
+            writes.extend(((row, col_value, excel_value, 'pressure' if kind == 'sched_pressure' else None),
+                           (row, col_warn, warn, 'status'), (row, col_scale, scale, 'status')))
+            if warn == '是':
+                app_alerts.append(f'{env} {canon}')
+            elif scale == '是':
+                app_alerts.append(f'{env} {canon}扩容')
+            default_source = ('decision-ops / 日累计' if kind == 'sched_pressure' else
+                              'SkyWalking / 日累计' if kind == 'concurrent' else 'Prometheus')
+            basis = str(note or '未设置阈值').replace('\n', ' ')
+            if kind == 'concurrent' and conc and conc.get(env):
+                basis += f'；并发峰值 ÷ 承载上限 {conc[env]}'
+            rows.append({'section': '应用', 'target': env, 'metric': canon, 'value': value,
+                         'unit': 's' if kind == 'gc' else '比率', 'warn': warn, 'scale': scale,
+                         'basis': basis,
+                         'status': item.get('status') or ('数据缺失' if value is None else '已采集'),
+                         'source': item.get('source') or default_source,
+                         'error': item.get('error') or '',
+                         'reason': item.get('reason') or item.get('error') or '',
+                         'query': item.get('query') or '',
+                         'cell': ws.cell(row, col_value).coordinate,
+                         'warn_cell': ws.cell(row, col_warn).coordinate,
+                         'scale_cell': ws.cell(row, col_scale).coordinate})
+    def summary(alerts, missing):
+        text = ('本周有 ' + str(len(alerts)) + ' 项达到预警/扩容值：' + '；'.join(alerts[:10])) if alerts else '已采集指标未达到预警/扩容值。'
+        return text + (f' 另有 {missing} 项数据缺失，不能判定是否正常。' if missing else '')
+    if server_missing or app_missing:
+        warnings.append(f'数据缺失：服务器 {server_missing} 项、应用 {app_missing} 项；数值留空，判定标为“数据缺失”')
+    server_summary, app_summary = summary(server_alerts, server_missing), summary(app_alerts, app_missing)
+    if server_partial:
+        server_summary += f' 另有 {server_partial} 项仅有部分数据，不能据此认定整期正常。'
+    if app_partial:
+        app_summary += f' 另有 {app_partial} 项仅有部分数据，不能据此认定整期正常。'
+    if app_unconfigured:
+        app_summary += f' 另有 {app_unconfigured} 项未设置预警阈值，未参与正常性判定。'
+    for row, value in ((layout['server_summary_row'], server_summary), (layout['app_summary_row'], app_summary)):
+        if row > 0:
+            cell = ws.cell(row, 1)
+            supported_text = str(cell.value or '').startswith(('本周', '已采集', '服务器小结', '应用小结'))
+            merged_anchor = any(m.min_row == row == m.max_row and m.min_col == 1 and m.max_col >= 9
+                                for m in ws.merged_cells.ranges)
+            if cell.data_type == 'f' or cell.__class__.__name__ == 'MergedCell':
+                warnings.append(f'{cell.coordinate} 为公式/合并从属单元格，保留原有小结')
+            elif not (supported_text or merged_anchor):
+                warnings.append(f'{cell.coordinate} 无法确认是小结位置，保留原内容；请在结果预览查看小结')
+            else:
+                writes.append((row, 1, value, None))
+    return {'rows': rows, 'warnings': warnings, 'server_summary': server_summary,
+            'app_summary': app_summary, 'thresholds': read_thresholds(ws), '_writes': writes}
+
+
+def preview_report(src, data, apply_thr=None, conc=None):
+    """Use exactly the same row locations, conversion and decisions as fill()."""
+    wb, signature = _open_report_template(src)
+    try:
+        ws = wb[SHEET]
+        if apply_thr:
+            apply_thresholds(ws, apply_thr)
+        result = _report_plan(ws, data, conc=conc)
+        result.pop('_writes')
+        result.update(source=os.path.abspath(src), sheet=SHEET, template_signature=signature)
+        return result
+    finally:
+        wb.close()
 
 
 # ============================== 写 Excel ==============================
+def _same_report_file(src, out):
+    if not src or not out:
+        return False
+    if os.path.normcase(os.path.realpath(src)) == os.path.normcase(os.path.realpath(out)):
+        return True
+    try:
+        return os.path.samefile(src, out)  # Hard links and Windows short-name aliases.
+    except FileNotFoundError:
+        return False
+
+
+def validate_report_output(src, out):
+    if not out or os.path.splitext(out)[1].lower() != '.xlsx':
+        raise ValueError('输出文件必须是 .xlsx')
+    if _same_report_file(src, out):
+        raise ValueError('输出文件与原模板相同，请另选文件名或使用建议路径，避免覆盖原模板。')
+    if not os.path.isdir(os.path.dirname(os.path.abspath(out))):
+        raise ValueError('输出目录不存在，请先选择有效目录')
+
+
 def _save(wb, src, out):
-    cand = out
-    for _ in range(6):
-        try:
-            if os.path.abspath(cand) != os.path.abspath(src):
-                shutil.copyfile(src, cand)
-            wb.save(cand)
-            return cand
-        except PermissionError:
-            root, ext = os.path.splitext(out)
-            cand = f"{root}_{dt.datetime.now():%H%M%S}{ext}"
-            log(f"[提示] 目标文件被占用，改写入: {os.path.basename(cand)}")
-    raise PermissionError(out)
+    """Save beside the target, then atomically replace it; never silently rename a locked target."""
+    from fineops_runtime import check_cancelled
+    check_cancelled()
+    validate_report_output(src, out)
+    out = os.path.abspath(out)
+    directory = os.path.dirname(out)
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix='.fineops-report-', suffix='.xlsx', dir=directory)
+        os.close(fd)
+        wb.save(tmp)
+        check_cancelled()
+        validate_report_output(src, out)
+        if os.path.exists(out):
+            backup = out + '.bak'
+            if os.path.exists(backup):
+                backup = out + f'.{dt.datetime.now():%Y%m%d-%H%M%S-%f}.bak'
+            shutil.copy2(out, backup)  # A failed backup must prevent overwriting an existing file.
+            log(f'[备份] {backup}')
+        os.replace(tmp, out)
+        return out
+    except PermissionError as exc:
+        raise PermissionError(f'无法写入“{out}”。请关闭 Excel 中的该文件，并检查目录写入权限后重试；原目标文件保持完整。') from exc
+    except OSError as exc:
+        raise OSError(f'保存周报失败“{out}”：{exc}；未完成的临时文件将被清理。') from exc
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError as exc:
+                log(f'[警告] 临时文件清理失败：{tmp}（{exc}）')
 
 
 def suggest_output(src: str, start: dt.datetime, end: dt.datetime) -> str:
-    """按模板命名规则生成输出文件名，放在桌面（动态读取，2026-W37-周报（9.5-9.11）.xlsx）"""
     iso = end.isocalendar()
-    name = f"{iso[0]}-W{iso[1]}-周报（{start.month}.{start.day}-{end.month}.{end.day}）.xlsx"
-    return os.path.join(_desktop(), name)
+    name = f'{iso[0]}-W{iso[1]}-周报（{start.month}.{start.day}-{end.month}.{end.day}）.xlsx'
+    output = os.path.join(_desktop(), name)
+    if _same_report_file(src, output):
+        base = os.path.splitext(output)[0] + '-已生成'
+        output = base + '.xlsx'
+        index = 2
+        while os.path.lexists(output):
+            output = f'{base}-{index}.xlsx'
+            index += 1
+    return output
 
 
-def fill(src, out, data, dry=False, apply_thr=None, conc=None):
-    if load_workbook is None:
-        raise RuntimeError("缺少 openpyxl")
-    wb = load_workbook(src)
-    ws = wb[SHEET]
-    if apply_thr:
-        apply_thresholds(ws, apply_thr)
-    server_alerts, app_alerts = [], []
-    hdr = {c: parse_header_rule(ws.cell(row=3, column=c).value) for c in range(7, 15)}
+def _report_period_text(data):
+    metadata = (data or {}).get('metadata') or {}
+    start, end = metadata.get('start'), metadata.get('end')
+    if start is None or end is None:
+        return None
+    try:
+        start_date = report_datetime(float(start)).date()
+        end_date = report_datetime(float(end)).date()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return (f'{start_date.year} 年 {start_date.month} 月 {start_date.day} 日 - '
+            f'{end_date.year} 年 {end_date.month} 月 {end_date.day} 日')
 
-    for row in range(4, 11):
-        ipcell = ws.cell(row=row, column=1).value
-        if not ipcell:
-            continue
-        m = re.search(r'(\d+\.\d+\.\d+\.\d+)', str(ipcell))
-        if not m:
-            continue
-        ip = m.group(1)
-        d = data["servers"].get(ip)
-        if not d:
-            log(f"[警告] {ip} 无数据"); continue
-        cpu_p, cpu_a = d["cpu"]["peak"], d["cpu"]["avg"]
-        mem_p, mem_a = d["mem"]["peak"], d["mem"]["avg"]
-        disk_p, inode_p = d["disk"]["peak"], d["inode"]["peak"]
 
-        def _r(v):
-            return round(v, 1) if v is not None else ""
-        ws.cell(row=row, column=2).value = _r(cpu_p)
-        ws.cell(row=row, column=3).value = _r(mem_p)
-        ws.cell(row=row, column=4).value = _r(disk_p)
-        ws.cell(row=row, column=5).value = _r(disk_p)
-        ws.cell(row=row, column=6).value = _r(inode_p)
+def _update_overview_period(wb, data):
+    if '周报总览' not in wb.sheetnames:
+        return
+    period = _report_period_text(data)
+    if period is None:
+        log('[警告] 采集结果没有有效统计日期，未更新周报总览报告周期。')
+        return
+    ws = wb['周报总览']
+    for row in range(1, ws.max_row + 1):
+        label = ws.cell(row, 1).value
+        if isinstance(label, str) and label.strip() == '报告周期':
+            ws.cell(row, 2).value = period
+            return
+    log('[警告] 周报总览中未找到“报告周期”标签，未更新报告周期。')
 
-        vals = {7: (cpu_a, cpu_p), 8: (cpu_a, cpu_p), 9: (mem_a, mem_p), 10: (mem_a, mem_p),
-                11: (disk_p, disk_p), 12: (disk_p, disk_p),
-                13: (inode_p, inode_p), 14: (inode_p, inode_p)}
-        names = {7: "CPU", 8: "CPU扩容", 9: "内存", 10: "内存扩容",
-                 11: "磁盘", 12: "磁盘扩容", 13: "Inode", 14: "Inode扩容"}
-        for col in range(7, 15):
-            ths, mode = hdr[col]
-            avg_v, pk_v = vals[col]
-            avg_v, pk_v = (avg_v or 0) / 100, (pk_v or 0) / 100
-            if mode == "and" and len(ths) == 2:
-                hit = avg_v > ths[0] and pk_v > ths[1]
-            elif mode == "or" and len(ths) == 2:
-                hit = avg_v > ths[0] or pk_v > ths[1]
-            elif mode == "single" and len(ths) == 1:
-                hit = pk_v > ths[0]
-            else:
-                hit = False
-            cell = ws.cell(row=row, column=col)
-            cell.value = "是" if hit else "否"
-            cell.fill = PatternFill(fill_type="solid", fgColor=YELLOW_HEX) if hit \
-                else PatternFill(fill_type=None)
-            if hit:
-                server_alerts.append(f"{ip} {names[col]}")
 
-    for row in range(14, 25):
-        label = ws.cell(row=row, column=1).value
-        if not label:
-            continue
-        entry = match_metric(str(label).strip())
-        if not entry:
-            log(f"[注意] 未识别的行名: {label!r}")
-            continue
-        canon, _key, kind, _tpl = entry
-        for env, col_v, col_w, col_s, col_note in (
-                ("BI", 2, 3, 4, ws.cell(row=row, column=5).value),
-                ("FR", 6, 7, 8, ws.cell(row=row, column=9).value)):
-            item = data["apps"][env].get(canon)
-            if not item:
-                continue
-            v = item["peak"]
-            vcell = ws.cell(row=row, column=col_v)
-            if kind == "gc":
-                vcell.value = f"{v:.2f}s" if v is not None else ""
-            elif v is None:
-                vcell.value = ""
-            elif kind == "sched_pressure":
-                # 调度压力接口只返回整数百分比 → 单元格用 0% 格式，显示成 62%（不带小数）
-                vcell.value = round(v, 4)
-                vcell.number_format = "0%"
-            else:
-                vcell.value = round(v, 4)
-            warn, scale = parse_note(col_note)
-            cw = ws.cell(row=row, column=col_w)
-            cs = ws.cell(row=row, column=col_s)
-            cw.value = judge(v, warn)
-            cs.value = judge(v, scale)
-            for cell, hit in ((cw, cw.value == "是"), (cs, cs.value == "是")):
-                cell.fill = PatternFill(fill_type="solid", fgColor=YELLOW_HEX) if hit \
-                    else PatternFill(fill_type=None)
-            if cw.value == "是":
-                app_alerts.append(f"{env} {canon}")
-
-    def _sum(lst):
-        return "本周无指标达到预警值。" if not lst else \
-               f"本周有 {len(lst)} 项达到预警值：" + "；".join(lst[:10])
-
-    ws.cell(row=2, column=1).value = _sum(server_alerts)
-    ws.cell(row=12, column=1).value = _sum(app_alerts)
-
-    eff = read_thresholds(ws)
-    if dry:
-        log("[DRY-RUN] 未写文件。")
-        log("  服务器小结： " + _sum(server_alerts))
-        log("  应用小结： " + _sum(app_alerts))
-        return None, eff
-
-    if os.path.abspath(out) == os.path.abspath(src):
-        try:
-            shutil.copyfile(src, src + ".bak")
-            log(f"[备份] {os.path.basename(src)}.bak")
-        except Exception as ex:
-            log(f"[警告] 备份失败: {ex}")
-    return _save(wb, src, out), eff
+def fill(src, out, data, dry=False, apply_thr=None, conc=None, expected_signature=None):
+    if not dry:
+        validate_report_output(src, out)
+    wb, _ = _open_report_template(src, expected_signature)
+    try:
+        ws = wb[SHEET]
+        if apply_thr:
+            apply_thresholds(ws, apply_thr)
+        plan = _report_plan(ws, data, conc=conc)
+        _update_overview_period(wb, data)
+        for row, col, value, style in plan['_writes']:
+            cell = ws.cell(row, col)
+            cell.value = value
+            if style == 'pressure':
+                cell.number_format = '0%'
+            elif style == 'status':
+                if value == '是':
+                    cell.fill = PatternFill(fill_type='solid', fgColor=YELLOW_HEX)
+                elif cell.fill.fill_type == 'solid' and cell.fill.fgColor.type == 'rgb' and cell.fill.fgColor.rgb == YELLOW_HEX:
+                    cell.fill = PatternFill(fill_type=None)
+        for warning in plan['warnings']:
+            log('[警告] ' + warning)
+        log('服务器小结：' + plan['server_summary'])
+        log('应用小结：' + plan['app_summary'])
+        if dry:
+            log('[DRY-RUN] 仅预览，未写文件。')
+            return None, plan['thresholds']
+        return _save(wb, src, out), plan['thresholds']
+    finally:
+        wb.close()
 
 
 # ============================== 自启动（任务计划程序） ==============================
@@ -1483,15 +2084,22 @@ def _current_user():
 
 
 def _write_task_xml(cfg) -> str:
-    hh, mm = (cfg.get("morning_start") or "07:00").split(":")[:2]
-    startboundary = f"2000-01-01T{int(hh):02d}:{int(mm):02d}:00"
     cmd, arg = _autostart_command()
-    xml = TASK_XML.format(startboundary=startboundary, command=cmd,
-                          arguments=arg, userid=_current_user() or "")
-    tmp = os.path.join(tempfile.gettempdir(), "fineops_task.xml")
-    with io.open(tmp, "w", encoding="utf-16") as fh:
-        fh.write(xml)
-    return tmp
+    if getattr(sys, "frozen", False):
+        arg = "--schedule-daemon"
+    else:
+        arg = f'"{os.path.abspath(__file__)}" --schedule-daemon'
+    # Task Scheduler does not inherit a launcher shell's working/data directory.
+    import subprocess as sp
+    arg += " " + sp.list2cmdline(["--data-dir", data_dir()])
+    plan = peak_schedule.settings(cfg)
+    xml = peak_schedule.task_xml(cmd, arg, _current_user() or "", app_dir(),
+                                 delay_min=plan.get("delay_min", 1),
+                                 catch_up=plan["catch_up"])
+    fd, path = tempfile.mkstemp(prefix="fineops-task-", suffix=".xml")
+    with os.fdopen(fd, "w", encoding="utf-16") as stream:
+        stream.write(xml)
+    return path
 
 
 def _schtasks_create(tmp):
@@ -1499,11 +2107,6 @@ def _schtasks_create(tmp):
     r = subprocess.run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", tmp, "/F"],
                        capture_output=True, timeout=60)
     msg = (r.stdout or r.stderr or b"").decode("gbk", errors="replace").strip()
-    if r.returncode != 0:                       # 已存在时先删再建
-        subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], capture_output=True)
-        r = subprocess.run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", tmp, "/F"],
-                           capture_output=True, timeout=60)
-        msg = (r.stdout or r.stderr or b"").decode("gbk", errors="replace").strip()
     return r.returncode == 0, msg
 
 
@@ -1538,6 +2141,20 @@ def _elevated_create(tmp):
     return False, "管理员权限已确认，但注册未能验证成功"
 
 
+def _launch_schedule_daemon():
+    """Start the quiet per-user APScheduler process; Windows task relaunches it at logon."""
+    if os.name != "nt":
+        raise RuntimeError("后台调度进程仅支持 Windows")
+    command, _ = _autostart_command()
+    args = [command]
+    if not getattr(sys, "frozen", False):
+        args.append(os.path.abspath(__file__))
+    args.extend(("--schedule-daemon", "--data-dir", data_dir()))
+    subprocess.Popen(args, cwd=app_dir(), stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     close_fds=True, creationflags=0x00000008 | 0x08000000)
+
+
 def _runkey_set():
     """方式四（兜底）：HKCU 登录启动项。仅登录时触发，无每日定时/延迟语义。"""
     import winreg
@@ -1569,42 +2186,33 @@ def _runkey_enabled():
 
 
 def enable_autostart(cfg, allow_elevate=False, allow_runkey=False):
-    """注册开机自启动。返回 (ok, msg, mode)；mode: task / task-elevated / runkey / None"""
+    """Register periodic statistics, preserving the previous task on registration error."""
     if _schtasks_disabled():
         return False, "当前环境禁用了任务计划程序", None
     tmp = _write_task_xml(cfg)
-    errs = []
-
-    ok, msg = _schtasks_create(tmp)
-    if ok:
-        return True, "已注册计划任务（登录/每日定时触发）", "task"
-    errs.append("schtasks: " + (msg or "失败"))
-
-    ok, msg = _ps_register(tmp)
-    if ok:
-        return True, "已注册计划任务（PowerShell 方式，登录/每日定时触发）", "task"
-    errs.append("Register-ScheduledTask: " + (msg or "失败"))
-
-    if allow_elevate:
-        ok, msg = _elevated_create(tmp)
-        if ok:
-            return True, msg, "task-elevated"
-        errs.append("提权重试: " + msg)
-        if allow_runkey and not _runkey_enabled():
-            try:
-                _runkey_set()
-                return True, ("计划任务注册被策略拦截，已退化为「登录启动项」"
-                              "（仅登录时触发，无每日定时）"), "runkey"
-            except OSError as ex:
-                errs.append("登录启动项: " + str(ex))
-    elif allow_runkey and not _runkey_enabled():
-        try:
-            _runkey_set()
-            return True, "计划任务注册失败，已退化为「登录启动项」（仅登录时触发）", "runkey"
-        except OSError as ex:
-            errs.append("登录启动项: " + str(ex))
-
-    return False, "\n".join(errs), None
+    try:
+        ok, msg = _schtasks_create(tmp)
+        if not ok:
+            ok, other = _ps_register(tmp)
+            if not ok: return False, msg + "\n" + other, None
+        # Query verifies the registered definition; never label a Run key as periodic.
+        import xml.etree.ElementTree as ET
+        result = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"],
+                                capture_output=True, timeout=30)
+        actual = ET.fromstring(result.stdout)
+        ns = {"t": peak_schedule.NS}
+        triggers = actual.find(".//t:Triggers", namespaces=ns)
+        command = actual.findtext(".//t:Exec/t:Command", namespaces=ns)
+        arguments = actual.findtext(".//t:Exec/t:Arguments", default="", namespaces=ns)
+        if result.returncode or triggers is None or triggers.find("t:LogonTrigger", ns) is None or command != _autostart_command()[0] or "--schedule-daemon" not in arguments or "--data-dir" not in arguments:
+            return False, "计划任务注册后校验未通过，请检查系统任务定义", None
+        _runkey_remove()
+        return True, "已注册登录启动任务并启用持久化调度；仅统计峰值，不自动写 Excel 或飞书", "task"
+    except Exception as ex:
+        return False, "计划任务注册/核对失败：" + str(ex), None
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
 
 
 def _task_query_ok():
@@ -1694,24 +2302,74 @@ def autostart_enabled():
     return _task_query_ok()
 
 
+def peak_task_status():
+    if _schtasks_disabled(): return "当前环境禁用 Windows 任务查询"
+    import xml.etree.ElementTree as ET
+    result = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"], capture_output=True, timeout=30)
+    if result.returncode:
+        return "系统任务不存在或无权查询 · 请保存并应用设置后重试"
+    root = ET.fromstring(result.stdout)
+    ns = {"t": peak_schedule.NS}
+    logon = root.find(".//t:LogonTrigger", namespaces=ns)
+    arguments = root.findtext(".//t:Exec/t:Arguments", namespaces=ns) or ""
+    if logon is None or "--schedule-daemon" not in arguments:
+        return "检测到旧版峰值任务 · 请保存并应用以升级为精准调度"
+    enabled = root.findtext(".//t:Settings/t:Enabled", default="true", namespaces=ns)
+    plan = peak_schedule.settings(load_config())
+    text = f"系统登录启动任务{'已启用' if enabled == 'true' else '已禁用'} · 北京时间 {plan['mode']}：{plan['spec']}"
+    text += "\n调度方式：APScheduler 持久化任务库"
+    path = os.path.join(data_dir(), "peak-task-result.json")
+    try:
+        with open(path, encoding="utf-8") as stream: last = json.load(stream)
+        text += f"\n最近运行：{last['finished_at']} · {last['status']}"
+        if last.get("error"): text += " · " + last['error']
+    except FileNotFoundError: text += "\n暂无本机定时运行结果"
+    return text
+
+
 # ============================== 周期解析 ==============================
 def parse_week(src, start, end):
-    """解析统计周期；解析不到抛 ValueError（GUI 也要能接住）"""
+    """Calendar dates are always interpreted in Beijing time, including cross-year filenames."""
+    tz = dt.timezone(dt.timedelta(hours=8))
+    if bool(start) != bool(end):
+        raise ValueError('开始与结束日期必须同时填写')
     if start and end:
-        s = dt.datetime.strptime(start, "%Y-%m-%d")
-        e = dt.datetime.strptime(end, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+        s = dt.datetime.strptime(start, "%Y-%m-%d").replace(tzinfo=tz)
+        e = dt.datetime.strptime(end, "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=tz)
+        if s > e:
+            raise ValueError('统计开始日期不能晚于结束日期')
         return s, e
     m = re.search(r'(\d{4})-W(\d+)', os.path.basename(src or ""))
     m2 = re.search(r'[（(]\s*(\d+)\.(\d+)\s*-\s*(\d+)\.(\d+)\s*[)）]', os.path.basename(src or ""))
     if m and m2:
-        y = int(m.group(1))
-        return (dt.datetime(y, int(m2.group(1)), int(m2.group(2))),
-                dt.datetime(y, int(m2.group(3)), int(m2.group(4)), 23, 59, 59))
+        y, week = int(m.group(1)), int(m.group(2))
+        anchor = dt.date.fromisocalendar(y, week, 7)
+        sm, sd, em, ed = (int(x) for x in m2.groups())
+        # ISO week 1 can end in December of the preceding calendar year.
+        candidates = []
+        for ey in range(y - 1, y + 2):
+            try:
+                e = dt.datetime(ey, em, ed, 23, 59, 59, tzinfo=tz)
+                sy = ey - 1 if (sm, sd) > (em, ed) else ey
+                s = dt.datetime(sy, sm, sd, tzinfo=tz)
+            except ValueError:
+                continue
+            if e.isocalendar()[:2] == (y, week):
+                candidates.append((abs((e.date() - anchor).days), s, e))
+        if candidates:
+            _, s, e = min(candidates)
+            return s, e
+        raise ValueError('文件名的 ISO 周号与日期区间不一致，请手工指定开始/结束日期')
     raise ValueError("无法从文件名解析统计周期，请手工指定开始/结束日期")
 
 
 # ============================== 核心动作 ==============================
-def do_fill(cfg, src, out, start, end, use_saved_thr, dry=False):
+def do_fill(cfg, src, out, start, end, use_saved_thr, dry=False, confirm=None):
+    if not dry:
+        validate_report_output(src, out)
+    validate_template(src)
+    if start > end:
+        raise ValueError('统计开始日期不能晚于结束日期')
     fo = FineOps(cfg).login()
     log("已登录，cookie + accessToken 就绪")
 
@@ -1739,64 +2397,155 @@ def do_fill(cfg, src, out, start, end, use_saved_thr, dry=False):
         bi = data["apps"]["BI"].get(label, {}).get("peak")
         fr = data["apps"]["FR"].get(label, {}).get("peak")
         if kind == "gc":
-            log(f"  {label:<26} BI={bi:>8.2f}s  FR={fr:>8.2f}s")
+            f = lambda v: f"{v:.2f}s" if v is not None else "-"
+            log(f"  {label:<26} BI={f(bi):>9}  FR={f(fr):>9}")
         else:
             f = lambda v: f"{v:.4f}" if v is not None else "-"
             log(f"  {label:<26} BI={f(bi):>10}  FR={f(fr):>10}")
 
-    real, eff = fill(src, out, data, dry=dry, apply_thr=apply_thr)
-    save_thresholds(eff)
+    conc = {'BI': cfg.get('conc_limit_bi'), 'FR': cfg.get('conc_limit_fr')}
+    preview = preview_report(src, data, apply_thr=apply_thr, conc=conc)
+    for warning in preview['warnings']:
+        log('[预览] ' + warning)
+    approved = confirm(preview) if callable(confirm) else False
+    if not dry and not approved:
+        log('[取消] 未确认写入，未生成 Excel。')
+        return None
+    real, eff = fill(src, out, data, dry=dry, apply_thr=apply_thr, conc=conc,
+                     expected_signature=preview['template_signature'])
+    if not dry:
+        save_thresholds(eff)
     return real
 
 
 def do_autostart_run():
-    """开机自启动入口：静默做每日采集；配置了「填写周报」时也会顺手填一次"""
-    cfg = load_config()
-    log._file = io.open(LOG_FILE, "a", encoding="utf-8")     # 静默模式写文件便于排查
+    """静默入口仅做每日采集；日志统一由 log() 原子追加、脱敏和轮转。"""
+    _do_autostart(load_config())
+
+
+def do_scheduled_run(cfg=None):
+    cfg = copy.deepcopy(cfg or load_config())
+    if not cfg.get("autostart_enabled"):
+        log("[定时统计] 未启用，退出")
+        return
+    validate_config(cfg)
+    plan = peak_schedule.settings(cfg)
+    cfg["_scheduled_run"] = True
+    # Nonzero failures activate the persistent scheduler's bounded retry policy.
+    outcome = {"started_at": peaks.iso(int(time.time() * 1000)), "status": "成功"}
     try:
-        _do_autostart(cfg)
+        with FileLock("task"):
+            check_cancelled()
+            result = env_check(cfg, allow_atrust=True, popup_if_logged_out=False, need_feishu=False)
+            if not result.get("network", {}).get("ok"):
+                raise RuntimeError("定时统计内网不可达，等待后台调度有限重试")
+            collect_daily(FineOps(cfg).login(), cfg)
+            log("[定时统计] 完成；已保存实际时间点及覆盖诊断")
+    except Exception as ex:
+        outcome.update(status="失败/部分完成", error=redact(ex))
+        raise
     finally:
+        outcome["finished_at"] = peaks.iso(int(time.time() * 1000))
+        atomic_json(os.path.join(data_dir(), "peak-task-result.json"), outcome)
+
+
+def _scheduled_peak_job(expected_signature=None):
+    """Stable, serializable callable; ignore jobs from superseded configurations."""
+    cfg = load_config(require_existing=True)
+    if cfg.get("_config_error"):
+        raise RuntimeError("无法读取定时统计配置，未执行本次采集")
+    if expected_signature is not None and peak_schedule.plan_signature(cfg) != expected_signature:
+        return
+    do_scheduled_run(cfg)
+
+
+def _run_schedule_daemon():
+    """Run an independent persistent scheduler process, surviving GUI shutdown."""
+    from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED, EVENT_JOB_EXECUTED
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+    from sqlalchemy.pool import NullPool
+
+    state_path = os.path.join(data_dir(), "scheduler-state.json")
+    with FileLock("scheduler"):
         try:
-            getattr(log, "_file").close()
-        except Exception:
-            pass
-        log._file = None
+            with open(state_path, encoding="utf-8") as stream:
+                state = json.load(stream)
+        except (OSError, ValueError):
+            state = {}
+        scheduler = BackgroundScheduler(
+            jobstores={"default": SQLAlchemyJobStore(url=peak_schedule.job_store_url(data_dir()),
+                                                     engine_options={"poolclass": NullPool})},
+            timezone=peak_schedule.TZ, job_defaults={"coalesce": True, "max_instances": 1},
+        )
+        controller = peak_schedule.PersistentSchedule(
+            scheduler, _scheduled_peak_job, lambda: load_config(require_existing=True),
+            lambda value: atomic_json(state_path, value), log, state,
+        )
+        scheduler.add_listener(controller.on_event, EVENT_JOB_ERROR | EVENT_JOB_MISSED | EVENT_JOB_EXECUTED)
+        scheduler.start(paused=True)
+        active = False
+        try:
+            while scheduler.running:
+                try:
+                    enabled = controller.sync()
+                except Exception as ex:
+                    log("[定时统计] 刷新任务失败，5 秒后重试：" + redact(ex))
+                    enabled = None
+                if enabled is False:
+                    log("[定时统计] 未启用，后台进程退出")
+                    return
+                if enabled is None:
+                    if active:
+                        scheduler.pause()
+                        active = False
+                    time.sleep(5)
+                    continue
+                if not active:
+                    scheduler.resume()
+                    active = True
+                    log("[定时统计] 后台调度进程已启动；关闭主界面不会中断")
+                time.sleep(1)
+        finally:
+            if scheduler.running:
+                # Keep the scheduler lock until an already running collection finishes.
+                scheduler.shutdown(wait=True)
 
 
 def _do_autostart(cfg):
     if not cfg.get("autostart_enabled"):
         log("[自启动] 未启用，退出")
         return
-    # 时间窗 + 延迟
+    validate_config(cfg)
+    # 验证失败立即终止，不能把坏配置降级成不限时间窗。
     delay = int(cfg.get("boot_delay_min") or 0)
     if delay > 0:
         log(f"[自启动] 开机/唤醒后等待 {delay} 分钟 ...")
-        time.sleep(delay * 60)
-    try:
-        h0, m0 = (cfg.get("morning_start") or "07:00").split(":")[:2]
-        h1, m1 = (cfg.get("morning_end") or "10:00").split(":")[:2]
-        now = dt.datetime.now()
-        lo = now.replace(hour=int(h0), minute=int(m0), second=0, microsecond=0)
-        hi = now.replace(hour=int(h1), minute=int(m1), second=59, microsecond=0)
-        if not (lo <= now <= hi):
-            log(f"[自启动] 当前 {now:%H:%M} 不在早晨窗口 {h0}:{m0}~{h1}:{m1} 内，退出")
-            return
-    except Exception as e:
-        log(f"[自启动] 时间窗解析失败({e})，按不限窗口处理")
-
-    # ---------- 环境检查（网络 + 飞书登录态） ----------
-    log("[自启动] 先做一次环境检查 …")
-    try:
-        res = env_check(cfg, allow_atrust=True, popup_if_logged_out=True)
+        interruptible_wait(delay * 60)
+    check_cancelled()
+    h0, m0 = (int(x) for x in cfg["morning_start"].split(":"))
+    h1, m1 = (int(x) for x in cfg["morning_end"].split(":"))
+    now = report_datetime(time.time())
+    lo = now.replace(hour=h0, minute=m0, second=0, microsecond=0)
+    hi = now.replace(hour=h1, minute=m1, second=59, microsecond=999999)
+    if not (lo <= now <= hi):
+        log(f"[自启动] 当前北京时间 {now:%H:%M} 不在窗口 {cfg['morning_start']}~{cfg['morning_end']} 内，退出")
+        return
+    # 等待期间不占锁，避免开机延迟期间阻挡用户手动运行。
+    with FileLock("task"):
+        log("[自启动] 检查 FineOps 网络 …")
+        check_cancelled()
+        res = env_check(cfg, allow_atrust=True, popup_if_logged_out=False, need_feishu=False)
         if not res.get("network", {}).get("ok"):
             log("[自启动] 内网仍不可达，本次采集跳过（下次触发会重试）")
             return
-    except Exception as ex:
-        log(f"[自启动] 环境检查异常（继续尝试采集）: {ex}")
-
-    fo = FineOps(cfg).login()
-    collect_daily(fo, cfg)
-    log("[自启动] 每日采集完成（周报请手动在界面里填写）")
+        check_cancelled()
+        fo = FineOps(cfg).login()
+        result = collect_daily(fo, cfg)
+        if result.failures:
+            log(f"[自启动] 部分完成，{len(result.failures)} 个来源需核对，已保存可用数据")
+        else:
+            log("[自启动] 每日采集完成（报表和飞书请在界面预览确认）")
 
 
 # ============================== 命令行 ==============================
@@ -1809,11 +2558,11 @@ def cli_main(argv):
     ap.add_argument("--no-gui", action="store_true", help="不弹系统文件对话框")
     ap.add_argument("--thresholds", choices=["ask", "file", "saved"], default="ask")
     ap.add_argument("--dry-run", action="store_true")
-    args, unknown = ap.parse_known_args(argv)
-    if unknown:
-        print("忽略未知参数:", unknown)
+    ap.add_argument("--yes", action="store_true", help="已确认预览目标后允许生成 Excel（不影响飞书）")
+    args = ap.parse_args(argv)
 
     cfg = load_config()
+    validate_config(cfg)
     src = args.src
     if not src:
         src = pick_xlsx(use_gui=not args.no_gui)
@@ -1824,6 +2573,11 @@ def cli_main(argv):
 
     s, e = parse_week(src, args.start, args.end)
     out = args.out or suggest_output(src, s, e)
+    if not args.dry_run:
+        try:
+            validate_report_output(src, out)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     print(f"统计区间: {s:%Y-%m-%d %H:%M} ~ {e:%Y-%m-%d %H:%M}")
     print("输出文件:", out)
 
@@ -1831,15 +2585,27 @@ def cli_main(argv):
     if args.thresholds == "saved":
         use_saved = True
     elif args.thresholds == "ask":
-        cur = read_thresholds(load_workbook(src)[SHEET])
+        cur = validate_template(src)["thresholds"]
         sv = load_saved_thresholds()
         if sv and sv != cur:
             print("文件里  :", _brief(cur))
             print("上次保存:", _brief(sv))
             use_saved = input("沿用上次保存的阈值？(Y/n) ").strip().lower() in ("", "y", "yes", "是")
 
+    def confirm(preview):
+        print(f"\n模板：{src}\n输出：{out}\n统计期：{s.isoformat()} ~ {e.isoformat()}")
+        for row in preview["rows"]:
+            print(f"{row['target']} | {row['metric']} | {row['value']} {row['unit']} | {row['status']} | 预警 {row['warn']} | 扩容 {row['scale']}")
+            print(f"  来源：{row['source']}；依据：{row['basis']}；{row.get('reason', '')}")
+        if args.dry_run:
+            return False
+        if args.yes:
+            return True
+        if not sys.stdin or not sys.stdin.isatty():
+            raise ValueError("非交互模式未确认写入。先用 --dry-run 核对，再加 --yes 允许生成 Excel")
+        return input("确认按以上目标与预览生成 Excel？输入 YES：").strip() == "YES"
     try:
-        real = do_fill(cfg, src, out, s, e, use_saved, dry=args.dry_run)
+        real = do_fill(cfg, src, out, s, e, use_saved, dry=args.dry_run, confirm=confirm)
     except ValueError as ex:
         raise SystemExit(str(ex))
     if real:
@@ -1993,8 +2759,8 @@ def _dir_writable(path):
     """目录可写性探测（不存在则尝试创建）"""
     try:
         os.makedirs(path, exist_ok=True)
-        probe = os.path.join(path, ".write_probe")
-        with open(probe, "w", encoding="utf-8") as f:
+        handle, probe = tempfile.mkstemp(prefix=".fineops-probe-", dir=path)
+        with os.fdopen(handle, "w", encoding="utf-8") as f:
             f.write("ok")
         os.remove(probe)
         return True
@@ -2003,54 +2769,19 @@ def _dir_writable(path):
 
 
 def _profile_dir():
-    """专属浏览器的数据目录。
-    ⚠ 不能只放在程序/工作区目录：目录被整体拷贝、设成只读或被别的 Edge 实例占用时，
-      Edge 会直接弹「无法读取和写入其数据目录」而完全打不开（实测用户遇到）。
-    策略：程序目录下已有可用（非空且可写）的旧 profile → 继续沿用（免重新扫码）；
-          否则用用户级固定目录 %LOCALAPPDATA%\\FineOps周报填报\\feishu_profile。"""
-    legacy = os.path.join(app_dir(), "feishu_profile")
-    try:
-        if os.path.isdir(legacy) and os.listdir(legacy) and _dir_writable(legacy):
-            return legacy
-    except Exception:
-        pass
-    base = (os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-            or os.path.expanduser("~"))
-    return os.path.join(base, "FineOps周报填报", "feishu_profile")
+    """登录态保存在当前用户数据目录；分发源码与 exe 均不携带浏览器身份。"""
+    # 安装目录与源码目录中的登录态不自动复用，避免把分发副本当作当前用户身份。
+    return os.path.join(data_dir(), "feishu_profile")
 
 
 FEISHU_WEB_PROFILE = _profile_dir()
-FEISHU_WEB_LEDGER = os.path.join(app_dir(), "feishu_ledger.json")
+FEISHU_WEB_LEDGER = os.path.join(data_dir(), "feishu_ledger.json")
 FEISHU_EDGE_CANDIDATES = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 )
-# 昨日抓包得到的一张 USER_CHANGES 帧（protobuf 外壳模板；发送时替换第 8 字段=内层 JSON）
-_TEMPLATE_FRAME_B64 = (
-"CAEQARgCIAEqDAoGcmVxX2lkEgIxNCqJAQoHY29udGV4dBJ+b3M9d2luZG93czthcHBfdmVyc2lvbj0xLjAuMjAuMTQ1MTtvc192"
-    "ZXJzaW9uPTEwO3BsYXRmb3JtPXdlYjtyZXF1ZXN0X2lkPURZMkF6cmlINTVTbC0yYzg1OWI3YWUxNzUzYmZlNWQzODkzZDA5OTEx"
-    "MGFiNGE4YmY3NDQzKosBCgp1c2VyX2FnZW50En1Nb3ppbGxhLzUuMCAoV2luZG93cyBOVCAxMC4wOyBXaW42NDsgeDY0KSBBcHBs"
-    "ZVdlYktpdC81MzcuMzYgKEtIVE1MLCBsaWtlIEdlY2tvKSBDaHJvbWUvMTUxLjAuMC4wIFNhZmFyaS81MzcuMzYgRWRnLzE1MS4w"
-    "LjAuMCokCgl4LWNvbW1hbmQSF2FwaS5iaXRhYmxlLnJjZS5tZXNzYWdlKg8KB2RvYy1iaXoSBExhcmsqEQoGZG9jLW9zEgd3aW5k"
-    "b3dzKhMKDGRvYy1wbGF0Zm9ybRIDd2ViKkMKClgtVFQtTE9HSUQSNTAyMTc4OTMxMzM2MTU4OTAwMDAwMDAwMDAwMDAwMDAwMDAw"
-    "ZmZmZmIyZjNhYjIyNmE2YzA4OgRqc29uQpsJeyJ0eXBlIjoiQklUQUJMRV9UQUJMRSIsImRhdGEiOnsibWVtYmVyX2lkIjo0Mzk2"
-    "NDY4MjMyMjgzNiwidXNlcl90aWNrZXQiOiJZSmF4QUJSTy9MT3RFWTg3dTh3R29CSlZWbEJ4S3pLbEhxSGVCUWVkWnI0UDRKVGJB"
-    "RitBYzVFVE9lL0IyWDYzK2tJdnNudFhzZXBXaVdzWEdLV1ptd0tTWFE5UmNhYWZtYm1JczV0bEtMWkxaSmswVEt1M2l3RnFJR29l"
-    "bUFPbFJ0ZEEwYlVCQjhYSk5ibHVWcXhud2c9PSIsInR5cGUiOiJVU0VSX0NIQU5HRVMiLCJ0b2tlbiI6InRibGJ0OTRGT2tQNEVY"
-    "QUMiLCJsYW5nIjoiemgiLCJzdWl0ZUxhbmciOiJ6aCIsImxvY2FsUmV2Ijo0OTEsIm9wZXJhdGlvbnMiOiJINHNJQUFBQUFBQUNB"
-    "MTJRMFc3VE1CU0czOFVYdldvYXgyblhKRktGQm14U0pRUm9BalEwVGRHSmZaeVpPazVuTzhuS0ZDNTRpajNCYm5peXZRVk9LUmZn"
-    "cTkvL09lZjdqMzN6U0hqYk5HQUVLY2k1RUZmSVd5dmNGMGJteEIvMlNBbzJKOEM5YW8wanhjM2pTWWRtQVI0VzhIZmkzd0VQbGNi"
-    "dGhQU1ZybnkrdlB5dys3aTh1RDUvRTdwNmhjT3gxdU5BMWFmWGVaNEYxeDR4UnovSXZsL0RRSWZyblV0Q2JZb2lSZGdVdFg1NzBs"
-    "SUxWMy9kdm5QRGRQdVR2QXB3MEYxUXlUckxHY3N5T3AxeFBHMTBCV1lYK0lyUzFOeXZzanFndVVYd0tDNGV2SVd0a2UwRU05QUVC"
-    "SG41OWZUeTh6bjBvSG4vbndOOTJNSit0anFZZDk3dlhSSEhMbzFVSTVYR2hVVGw3am91ekNKOGJldzhlTVVqaTY3dExNZTRUK0kr"
-    "TFNsTm1DZ1R3VmVZMExNSXBhRFJNcWVyQ05oWkdqRmFDWkF5cFZ6VVAxNnBCbW9zbmZxT216VjdXTE1aNzN3NXZYZ2pVRUtuZlNT"
-    "QjQreStBNjM4WVRPVHJXM0FiNzd0c1o2NWtMMURXNTY4eFlEVm5vemplRHNuN21ENHBZYWFGSFM4L1EwemtldkZDQUlBQUE9PSIs"
-    "InNpZ25hdHVyZSI6IjI0YjA1NDM4LTkyOGUtNGI1Ny05ZGMwLTZlNzFiMWVhODQwYiIsImNvbnRlbnRfdHlwZSI6Imd6aXAvYmFz"
-    "ZTY0Iiwicm91dGVfa2V5IjoiUk9jMmJqMlo2YU5STTBzSkJZT2M1eTA3bk5oIn0sInZlcnNpb24iOjIsInJlcV9pZCI6MTQsImNv"
-    "bnRleHQiOnsib3MiOiJ3aW5kb3dzIiwiYXBwX3ZlcnNpb24iOiIxLjAuMjAuMTQ1MSIsIm9zX3ZlcnNpb24iOiIxMCIsInBsYXRm"
-    "b3JtIjoid2ViIiwicmVxdWVzdF9pZCI6IkRZMkF6cmlINTVTbC0yYzg1OWI3YWUxNzUzYmZlNWQzODkzZDA5OTExMGFiNGE4YmY3"
-    "NDQzIn19SgA="
-)
+# 已移除历史认证与操作载荷的 protobuf 协议外壳；第 8 字段仅在内存中填入当前会话。
+_TEMPLATE_FRAME_B64 = 'CAEQARgCIAEqDAoGcmVxX2lkEgIxNCqJAQoHY29udGV4dBJ+b3M9d2luZG93czthcHBfdmVyc2lvbj0xLjAuMjAuMTQ1MTtvc192ZXJzaW9uPTEwO3BsYXRmb3JtPXdlYjtyZXF1ZXN0X2lkPURZMkF6cmlINTVTbC0yYzg1OWI3YWUxNzUzYmZlNWQzODkzZDA5OTExMGFiNGE4YmY3NDQzKosBCgp1c2VyX2FnZW50En1Nb3ppbGxhLzUuMCAoV2luZG93cyBOVCAxMC4wOyBXaW42NDsgeDY0KSBBcHBsZVdlYktpdC81MzcuMzYgKEtIVE1MLCBsaWtlIEdlY2tvKSBDaHJvbWUvMTUxLjAuMC4wIFNhZmFyaS81MzcuMzYgRWRnLzE1MS4wLjAuMCokCgl4LWNvbW1hbmQSF2FwaS5iaXRhYmxlLnJjZS5tZXNzYWdlKg8KB2RvYy1iaXoSBExhcmsqEQoGZG9jLW9zEgd3aW5kb3dzKhMKDGRvYy1wbGF0Zm9ybRIDd2ViKkMKClgtVFQtTE9HSUQSNTAyMTc4OTMxMzM2MTU4OTAwMDAwMDAwMDAwMDAwMDAwMDAwZmZmZmIyZjNhYjIyNmE2YzA4OgRqc29uQgJ7fUoA'
 
 # 钩子版本号：钩子内容有升级时 +1，旧页面会被强制重载以装载新钩子
 _WS_HOOK_V = 3
@@ -2203,6 +2934,7 @@ class _WSClient:
     """极简 WebSocket 客户端（RFC6455，客户端掩码）——只用标准库"""
 
     def __init__(self, host, port, path):
+        check_cancelled()
         self.sock = socket.create_connection((host, port), timeout=30)
         self.sock.settimeout(30)
         key = base64.b64encode(os.urandom(16)).decode()
@@ -2211,8 +2943,15 @@ class _WSClient:
             f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
             "Sec-WebSocket-Version: 13\r\n\r\n").encode())
         buf = b""
+        deadline = time.monotonic() + 30
         while b"\r\n\r\n" not in buf:
-            buf += self.sock.recv(4096)
+            check_cancelled()
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket 握手时连接关闭")
+            buf += chunk
+            if len(buf) > 65536 or time.monotonic() > deadline:
+                raise RuntimeError("WebSocket 握手超时或响应头过大")
         head, _, rest = buf.partition(b"\r\n\r\n")
         if b"101" not in head.split(b"\r\n")[0]:
             raise RuntimeError("WebSocket 握手失败")
@@ -2269,10 +3008,14 @@ class _WSClient:
     def close(self):
         try:
             self._send(0x8, b"")
+        except Cancelled:
+            raise
         except Exception:
             pass
         try:
             self.sock.close()
+        except Cancelled:
+            raise
         except Exception:
             pass
 
@@ -2288,12 +3031,17 @@ class _CDPSession:
         self._id = 0
 
     def call(self, method, params=None, timeout=30):
+        check_cancelled()
         self._id += 1
         mid = self._id
         self.ws.send_json({"id": mid, "method": method, "params": params or {}})
         deadline = time.time() + timeout
         while time.time() < deadline:
-            msg = self.ws.recv_msg(timeout=max(1, deadline - time.time()))
+            check_cancelled()
+            try:
+                msg = self.ws.recv_msg(timeout=min(1, max(0.1, deadline - time.time())))
+            except socket.timeout:
+                continue
             if msg.get("id") == mid:
                 if "error" in msg:
                     raise RuntimeError(f"CDP {method}: {msg['error']}")
@@ -2303,6 +3051,8 @@ class _CDPSession:
     def js(self, expression, timeout=30):
         res = self.call("Runtime.evaluate",
                         {"expression": expression, "returnByValue": True}, timeout=timeout)
+        if res.get("exceptionDetails"):
+            raise RuntimeError("飞书页面脚本执行失败，请刷新页面并重新预览")
         return res.get("result", {}).get("value")
 
     def close(self):
@@ -2357,7 +3107,14 @@ def _pb_build(fields):
     out = b""
     for fno, wt, v in fields:
         out += _pb_write_varint((fno << 3) | wt)
-        out += _pb_write_varint(v) if wt == 0 else _pb_write_varint(len(v)) + v
+        if wt == 0:
+            out += _pb_write_varint(v)
+        elif wt == 2:
+            out += _pb_write_varint(len(v)) + v
+        elif wt in (1, 5):
+            out += v
+        else:
+            raise ValueError("不支持的 protobuf wire type")
     return out
 
 
@@ -2389,17 +3146,19 @@ def _balanced_json(buf, start):
 def load_feishu_ledger():
     try:
         with open(FEISHU_WEB_LEDGER, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
+            ledger = json.load(fh)
+        if not isinstance(ledger, dict):
+            raise ValueError("台账根节点必须是对象")
+        return ledger
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as ex:
+        raise RuntimeError("飞书台账无法读取，为避免重复登记已停止。请备份并检查台账文件。") from ex
 
 
 def save_feishu_ledger(store):
-    try:
-        with open(FEISHU_WEB_LEDGER, "w", encoding="utf-8") as fh:
-            json.dump(store, fh, ensure_ascii=False, indent=2, sort_keys=True)
-    except Exception as e:
-        log(f"[警告] 飞书台账保存失败: {e}")
+    # 写入失败必须传给调用者：台账丢失后继续发送会造成重复登记。
+    atomic_json(FEISHU_WEB_LEDGER, store)
 
 
 def _feishu_parse_base(url):
@@ -2433,6 +3192,8 @@ class FeishuWeb:
             with _no_proxy_opener().open(f"http://127.0.0.1:{self.port}/json/version",
                                          timeout=3) as r:
                 return json.loads(r.read().decode())
+        except Cancelled:
+            raise
         except Exception:
             return None
 
@@ -2454,7 +3215,7 @@ class FeishuWeb:
         while time.time() - t0 < timeout:
             if self._cdp_alive():
                 return True
-            time.sleep(0.5)
+            interruptible_wait(0.5)
         return False
 
     def ensure_browser(self, url, minimized=True):
@@ -2491,11 +3252,13 @@ class FeishuWeb:
         """连上页面；返回页面 CDP 会话（顺带判断是否被踢到登录页）"""
         tgt = None
         for _ in range(120):                 # 0.4s × 120 = 最多 48s
-            time.sleep(0.4)
+            interruptible_wait(0.4)
             try:
                 with _no_proxy_opener().open(f"http://127.0.0.1:{self.port}/json",
                                              timeout=4) as r:
                     tabs = json.loads(r.read().decode())
+            except Cancelled:
+                raise
             except Exception:
                 continue
             for t in tabs:
@@ -2513,21 +3276,25 @@ class FeishuWeb:
         # 钩子升级（看不到新版本号=页面还挂着旧钩子）→ 必须重载，否则回执判定会失真
         try:
             hv = int(self.page.js("Number(window.__fsHookV||0)") or 0)
+        except Cancelled:
+            raise
         except Exception:
             hv = 0
         if not self.page.js("window.__fsHooked") or hv < _WS_HOOK_V:
             self.page.call("Page.reload", {"ignoreCache": False})
             # ⚠ reload 后短时间内 CDP 仍在**旧文档**上下文里求值（会读到旧钩子版本而误判就绪），
             #   所以先等新文档开始创建，之后必须同时满足「钩子版本就绪」+「文档不再 loading」
-            time.sleep(2.0)
+            interruptible_wait(2.0)
             t0 = time.time()
             while time.time() - t0 < 20:
-                time.sleep(0.5)
+                interruptible_wait(0.5)
                 try:
                     ok = self.page.js(
                         "(function(){try{return (window.__fsHookV||0)>=%d"
                         "&&document.readyState!=='loading';}catch(e){return false}})()"
                         % _WS_HOOK_V)
+                except Cancelled:
+                    raise
                 except Exception:
                     continue
                 if ok is True or str(ok).lower() == "true":
@@ -2544,16 +3311,20 @@ class FeishuWeb:
         need = set(need or [])
         deadline = time.time() + timeout
         while time.time() < deadline:
-            time.sleep(2)
+            interruptible_wait(2)
             try:
                 blob = self.page.js(
                     "JSON.stringify((window.__wsLog||[]).map(f=>f.s||('B'+f.b)))")
                 items = json.loads(blob) if isinstance(blob, str) else []
+            except Cancelled:
+                raise
             except Exception:
                 continue
             for it in items:
                 try:
                     raw = base64.b64decode(it[1:]) if it.startswith("B") else it.encode()
+                except Cancelled:
+                    raise
                 except Exception:
                     continue
                 pos = raw.find(b'{"channels"')
@@ -2564,6 +3335,8 @@ class FeishuWeb:
                     continue
                 try:
                     obj = json.loads(js.decode("utf-8"))
+                except Cancelled:
+                    raise
                 except Exception:
                     continue
                 d = obj.get("data") or {}
@@ -2593,13 +3366,15 @@ class FeishuWeb:
             try:
                 raw = self.page.js(_SCHEMA_JS, timeout=min(90, left))
                 got = (json.loads(raw or "{}") or {}).get("byId") or []
+            except Cancelled:
+                raise
             except Exception:
                 got = []
             items = [x for x in got if isinstance(x, dict) and x.get("id")]
             if (items and (not table_id or any(x.get("tid") == table_id for x in items))) \
                     or not wait or time.time() >= deadline:
                 break
-            time.sleep(2)
+            interruptible_wait(2)
         return self._schema_from_items(items, table_id=table_id)
 
     @staticmethod
@@ -2621,9 +3396,8 @@ class FeishuWeb:
             elif opts:
                 orphans.append({"id": it.get("id"), "options": opts})
         if table_id:
-            same = [x for x in named if x.get("tid") == table_id]
-            if same:                      # 有明确归属匹配 → 只用这些（取不到归属时不敢乱删）
-                named = same
+            # 归属不明时不能把同一文档的其它表字段拿来写入。
+            named = [x for x in named if x.get("tid") == table_id]
         fields, options = {}, {}
         for it in named:
             nm = it["name"]
@@ -2644,7 +3418,7 @@ class FeishuWeb:
         for f in fields.values():
             used_ids |= set(x["id"] for x in (f.get("options") or []))
         pool = [o for o in orphans if not (set(x["id"] for x in o["options"]) & used_ids)]
-        if len(empty_sel) == 1 and len(pool) == 1:
+        if not table_id and len(empty_sel) == 1 and len(pool) == 1:
             nm = empty_sel[0]
             fields[nm]["options"] = list(pool[0]["options"])
             for o in pool[0]["options"]:
@@ -2661,9 +3435,11 @@ class FeishuWeb:
             try:
                 if self.page.js("!!(window.__fsPick&&window.__fsPick())", timeout=10) is True:
                     return True
+            except Cancelled:
+                raise
             except Exception:
                 pass
-            time.sleep(0.3)
+            interruptible_wait(0.3)
         return False
 
     def _latest_server_rev(self, table_id):
@@ -2673,6 +3449,8 @@ class FeishuWeb:
             blob = self.page.js(
                 "JSON.stringify((window.__wsRecv||[]).map(f=>f.s||('B'+f.b)))")
             items = json.loads(blob) if isinstance(blob, str) else []
+        except Cancelled:
+            raise
         except Exception:
             return None
         best = None
@@ -2680,6 +3458,8 @@ class FeishuWeb:
             try:
                 raw = it.encode() if not it.startswith("B") else base64.b64decode(it[1:])
                 txt = raw.decode("utf-8", errors="ignore")
+            except Cancelled:
+                raise
             except Exception:
                 continue
             if "APPLY_FINISH" not in txt or f'"token":"{table_id}"' not in txt:
@@ -2693,6 +3473,7 @@ class FeishuWeb:
     def send_ops(self, table_id, ops, timeout=25, app=None):
         """把 OT 操作发到引擎连接，并用 signature 精确校验回执（防止把别人的提交当成自己的成功）
         app: 该表所属 appToken（新版从任务链接里解析；缺失时退回旧的两表配置）"""
+        check_cancelled()
         rev = self.revs.get(table_id)
         if rev is None:
             raise RuntimeError(f"没有 {table_id} 的版本号（localRev）")
@@ -2703,6 +3484,8 @@ class FeishuWeb:
         # 记录发送前的帧序号：只认「本次发送之后」收到的帧，避免拿历史 APPLY_FINISH 当成自己的回执
         try:
             n0 = int(self.page.js("Number(window.__wsN||0)") or 0)
+        except Cancelled:
+            raise
         except Exception:
             n0 = 0
         body = {"type": "BITABLE_TABLE",
@@ -2741,36 +3524,42 @@ class FeishuWeb:
         # 等回执：ACCEPT_COMMIT 必须带我们的 signature；APPLY_FINISH 必须带来新版本号
         deadline = time.time() + timeout
         accepted = False
+        applied_version = None
         while time.time() < deadline:
-            time.sleep(0.15)          # 回执通常 <0.5s 到，细粒度轮询（原来固定 1s 白等）
+            interruptible_wait(0.15)          # 回执通常 <0.5s 到，细粒度轮询（原来固定 1s 白等）
             try:
                 blob = self.page.js(
                     f"JSON.stringify((window.__wsRecv||[]).filter(f=>(f.n||0)>{n0})"
                     ".map(f=>f.s||('B'+f.b)))")
                 items = json.loads(blob) if isinstance(blob, str) else []
+            except Cancelled:
+                raise
             except Exception:
                 continue
             for it in items:
                 try:
                     raw = it.encode() if not it.startswith("B") else base64.b64decode(it[1:])
                     txt = raw.decode("utf-8", errors="ignore")
+                except Cancelled:
+                    raise
                 except Exception:
                     continue
                 if sig in txt and "ACCEPT_COMMIT" in txt:
                     accepted = True
                 if "APPLY_FINISH" not in txt:
                     continue
-                m2 = re.search(r'"token":"' + re.escape(table_id) + r'"[^}]*', txt)
+                m2 = re.search(r'"token"\s*:\s*"' + re.escape(table_id) + r'"[^}]*', txt)
                 if not m2:
                     continue
-                vs = re.findall(r'"version":(\d+)', txt)
-                if vs and int(vs[-1]) > rev:          # 必须是「比当前更新」的版本才算数
-                    self.revs[table_id] = int(vs[-1])
-                    return True
+                vs = re.findall(r'"version"\s*:\s*(\d+)', m2.group(0))
+                if vs and int(vs[-1]) > rev:
+                    applied_version = int(vs[-1])
+            if accepted and applied_version is not None:
+                self.revs[table_id] = applied_version
+                return True
         if accepted:
-            raise RuntimeError(f"服务端已受理但未确认生效（{table_id} 的 localRev 仍是 {rev}）"
-                               f"——本次操作很可能没落到表上")
-        raise RuntimeError("未收到操作回执（服务端未确认）")
+            raise RuntimeError("服务端已受理，但未收到本表生效回执。结果待核对，请勿重试或手工清除台账。")
+        raise RuntimeError("未收到完整操作回执，结果待核对；本次不会自动重发或删除记录。")
 
     def _app_of(self, table_id):
         for env, t in self.tables.items():
@@ -2824,6 +3613,8 @@ class FeishuWeb:
             title = str(self.page.js("document.title") or "")
             txt = str(self.page.js(
                 "(document.body&&document.body.innerText||'').slice(0,400)") or "")
+        except Cancelled:
+            raise
         except Exception:
             return ""
         if "Page not found" in title or "页面不存在" in txt:
@@ -2847,24 +3638,36 @@ class FeishuWeb:
         cur = ""
         try:
             cur = str(self.page.js("location.href") or "")
+        except Cancelled:
+            raise
         except Exception:
             pass
-        if tid not in cur:
+        want = urllib.parse.urlsplit(t.get("base_url") or "")
+        have = urllib.parse.urlsplit(cur)
+        if ((have.hostname or "").lower() != (want.hostname or "").lower()
+                or _task_table_meta(cur)[:2] != _task_table_meta(t.get("base_url"))[:2]):
             self.revs.pop(tid, None)          # 丢掉旧版本号 → 强制等本表的新心跳
             log(f"  [飞书] 页面不在 {t.get('table_name') or tid}，切换中 …")
             try:
-                self.page.js(f"location.href='{t['base_url']}'")
-                time.sleep(8)
+                self.page.js("location.href=" + json.dumps(t["base_url"]))
+                interruptible_wait(8)
+            except Cancelled:
+                raise
             except Exception as ex:
                 log(f"  [飞书] 切换页面失败（{ex}）")
         try:
             if not self.revs.get(tid):
                 self.wait_params(timeout=wait, need={tid})
+        except Cancelled:
+            raise
         except Exception as ex:
             log(f"  [飞书] 等待 {tid} 的版本号失败（{ex}）")
-        return bool(self.revs.get(tid))
+        final = str(self.page.js("location.href") or "")
+        return (bool(self.revs.get(tid))
+                and (urllib.parse.urlsplit(final).hostname or "").lower() == (want.hostname or "").lower()
+                and _task_table_meta(final)[:2] == _task_table_meta(t.get("base_url"))[:2])
 
-    def write_task_records(self, task, day, records, dry=False):
+    def write_task_records(self, task, day, records, dry=False, journal=None):
         """按任务模板写记录（记录 = 若干字段的取值规则，值已解析好）
         records: [{"name": 记录名, "cells": {字段名: {"kind":…, "value":…}}}]
         返回 [(记录名, recordId, 是否成功)]
@@ -2903,6 +3706,7 @@ class FeishuWeb:
         live_fields = None                 # 选项匹配不上时惰性拉取的最新字段（含选项）
         self.last_missing = []
         for rec in records:
+            check_cancelled()
             name = rec.get("name") or "(未命名记录)"
             date_cells, other_cells, missing = {}, {}, []
             for fname, cell in (rec.get("cells") or {}).items():
@@ -2924,6 +3728,8 @@ class FeishuWeb:
                         try:
                             d = dt.datetime.strptime(str(val)[:10], "%Y-%m-%d").date()
                             val = int(dt.datetime.combine(d, dt.time()).timestamp() * 1000)
+                        except Cancelled:
+                            raise
                         except Exception:
                             missing.append(f"{fname}(日期值无效)")
                             continue
@@ -2961,7 +3767,10 @@ class FeishuWeb:
                     other_cells[fid] = {"type": 4, "value": oids}
                 elif kind == "number":
                     try:
+                        import math
                         fv = float(val)
+                        if not math.isfinite(fv):
+                            raise ValueError("非有限数字")
                     except (TypeError, ValueError):
                         missing.append(f"{fname}(不是数字)")
                     else:
@@ -2975,6 +3784,9 @@ class FeishuWeb:
                 log(f"  [飞书] ⚠ {name}: 以下字段未写入 → {'、'.join(missing)}")
                 for _m in missing:
                     self.last_missing.append("%s/%s" % (name, _m))
+                raise RuntimeError(f"记录「{name}」存在无效或不可写字段，已阻止整条写入：{'、'.join(missing)}")
+            if not date_cells and not other_cells:
+                raise RuntimeError(f"记录「{name}」没有可写字段，已阻止空行写入")
             if dry:
                 flat = {k: v for k, v in list(date_cells.items()) + list(other_cells.items())}
                 log(f"  [飞书] [彩排] {name}: {flat}")
@@ -2997,37 +3809,19 @@ class FeishuWeb:
                     "viewId": view_id, "recordId": rec_id, "viewType": 1,
                     "data": other_cells}], "syncFlag": 0}
             ops_frame = [add] + ([setr] if setr else [])
+            if journal:
+                journal("pending", name, rec_id)
             try:
                 self.send_ops(task["table_id"], ops_frame, app=task.get("app"))
-            except Exception as ex:
-                # 空闲久了常见两类瞬时故障：连接刚重连、localRev 落后 → 纠正后重试一次
-                log(f"  [飞书] ⚠ {name} 第一次发送未成功（{ex}）")
-                try:
-                    nv = self._latest_server_rev(task["table_id"])
-                    cur = self.revs.get(task["table_id"]) or 0
-                    if nv and nv > cur:
-                        log(f"  [飞书] 检测到服务端版本已到 {nv}（本地 {cur}），同步后重试")
-                        self.revs[task["table_id"]] = nv
-                    else:
-                        self.revs.pop(task["table_id"], None)
-                        self.wait_params(timeout=25, need={task["table_id"]})
-                    time.sleep(0.4)
-                    self.send_ops(task["table_id"], ops_frame, app=task.get("app"))
-                    log(f"  [飞书] 已写入 {day} {name}（重试成功）")
-                except Exception as ex2:
-                    log(f"  [飞书] ⚠ {name} 写入失败（{ex2}），回滚该条 …")
-                    try:
-                        self.del_records(task["table_id"], [rec_id], view_id=view_id,
-                                         app=task.get("app"))
-                        log("  [飞书] 已回滚本条")
-                    except Exception as ex3:
-                        log(f"  [飞书] ⚠ 回滚失败（{ex3}）；残留 recordId={rec_id}，"
-                            f"可用「撤销今天登记」清理")
-                    out.append((name, rec_id, False))
-                    continue
+            except BaseException:
+                if journal:
+                    journal("unknown", name, rec_id)
+                raise
+            if journal:
+                journal("confirmed", name, rec_id)
             log(f"  [飞书] 已写入 {day} {name}")
             out.append((name, rec_id, True))
-            time.sleep(0.2)
+            interruptible_wait(0.2)
         self.last_schema = {"fields": fields, "options": opts}   # 供任务回填字段缓存
         return out
 
@@ -3174,7 +3968,7 @@ def _match_source(label):
     return next((p for p in TASK_SOURCES if p[1] == metric and p[2] == env), None)
 
 
-def resolve_source(cfg, label, day, fo_box=None, override=None):
+def resolve_source(cfg, label, day, fo_box=None, override=None, local_only=False):
     """按来源标签取当天的值：先读本地日累计，没有就实时查一次 FineOps
     fo_box: 长度 1 的 list，用于缓存 FineOps 会话（避免重复登录）"""
     pair = _match_source(label)
@@ -3190,13 +3984,20 @@ def resolve_source(cfg, label, day, fo_box=None, override=None):
             v = override[env]
         if v is not None:
             return _as_int(v)
-        mx, n, _t0, _t1 = _fo_of(cfg, fo_box).schedule_pressure(ENVS[env]["group"])
-        log(f"  [取值] {label} 当天无累计，实时取 24h 峰值 = {mx}%")
+        if local_only:
+            return None
+        result = _fo_of(cfg, fo_box).schedule_pressure(ENVS[env]["group"])
+        mx, n, _t0, _t1 = result
+        raw = getattr(result, "samples", [])
+        selected = [p for p in raw if report_timestamp(d0)*1000 <= p[0] <= report_timestamp(d1)*1000]
+        if raw: mx = max((v for _, v in selected), default=None)
+        log(f"  [取值] {label} 实时按目标日期裁剪，峰值 = {mx}%")
         v = _as_int(mx)
         if v is not None:                     # 顺手记入日累计：同一天再执行就不用再查一次
             try:
                 ps = load_pressure_store()
-                store_daily_max(ps, day.isoformat(), {env: v})
+                if selected: peaks.merge_samples(ps, env, selected, peaks.iso(int(time.time()*1000)), 300)
+                else: store_daily_max(ps, day.isoformat(), {env: v})
                 save_pressure_store(ps)
             except Exception:
                 pass
@@ -3204,7 +4005,9 @@ def resolve_source(cfg, label, day, fo_box=None, override=None):
     v = store_coverage(load_usercnt_store(), d0, d1)[env]["max"]
     if v is not None:
         return _as_int(v)
-    st = int(d0.timestamp())
+    if local_only:
+        return None
+    st = int(report_timestamp(d0))
     info = _fo_of(cfg, fo_box).user_count_peak(ENVS[env]["group"], st * 1000,
                                               (st + 86399) * 1000)
     log(f"  [取值] {label} 当天无累计，实时取峰值 = {info.get('max')}")
@@ -3212,7 +4015,9 @@ def resolve_source(cfg, label, day, fo_box=None, override=None):
     if v is not None:
         try:
             us = load_usercnt_store()
-            store_daily_max(us, day.isoformat(), {env: v})
+            if info.get("samples"):
+                peaks.merge_samples(us, env, info["samples"], peaks.iso(int(time.time()*1000)), peaks.USER_GAP_SECONDS)
+            else: store_daily_max(us, day.isoformat(), {env: v})
             save_usercnt_store(us)
         except Exception:
             pass
@@ -3241,13 +4046,17 @@ def _task_table_meta(base_url):
 def load_tasks(cfg):
     """取任务列表；为空时尝试从旧的两表配置迁移"""
     tasks = cfg.get("feishu_tasks")
-    if tasks:
-        if normalize_source_labels(cfg):
-            try:
-                save_config(cfg)
-                log("[飞书] 已把任务里的旧「取值来源」标签规整为标准标签")
-            except Exception:
-                pass
+    if "feishu_tasks" in cfg:
+        if not isinstance(tasks, list):
+            raise ValueError("飞书任务配置须为列表")
+        changed = normalize_source_labels(cfg)
+        for task in tasks:
+            changed = _ensure_record_ids(task) or changed
+        if changed:
+            if save_config(cfg):
+                log("[飞书] 已规整任务取值来源及稳定记录 ID")
+            else:
+                log("[警告] 飞书任务规整结果仅本次有效，请检查配置保存状态")
         return tasks
     return migrate_feishu_tasks(cfg)
 
@@ -3281,7 +4090,7 @@ def migrate_feishu_tasks(cfg):
     out = []
     for env in ("BI", "FR"):
         t = tabs.get(env) or {}
-        if not t.get("base_url"):
+        if not t.get("base_url") or "YOUR_" in t.get("base_url", ""):
             continue
         name, rows = legacy[env]
         records = []
@@ -3305,10 +4114,25 @@ def migrate_feishu_tasks(cfg):
 
 
 def new_task_id():
-    return "t" + dt.datetime.now().strftime("%m%d%H%M%S")
+    return "t" + uuid.uuid4().hex
 
 
-def resolve_record(cfg, rec, day, fo_box=None, override=None):
+def _ensure_record_ids(task):
+    """Give old rows their original index as a persistent ID; preserve existing journal keys."""
+    seen = set()
+    changed = False
+    for index, record in enumerate(task.get("records") or []):
+        identity = str(record.get("id") or index)
+        if identity in seen:
+            raise ValueError("任务中的记录 ID 重复，请核对任务配置")
+        seen.add(identity)
+        if record.get("id") != identity:
+            record["id"] = identity
+            changed = True
+    return changed
+
+
+def resolve_record(cfg, rec, day, fo_box=None, override=None, local_only=False):
     """把一条记录模板的规则解析成 {字段名: {"kind":…, "value":…}}"""
     cells = {}
     for fname, rule in (rec.get("values") or {}).items():
@@ -3319,18 +4143,18 @@ def resolve_record(cfg, rec, day, fo_box=None, override=None):
         kind = rule.get("kind") or "text"
         if kind == "date":
             if mode == "today":
-                v = int(dt.datetime.combine(day, dt.time()).timestamp() * 1000)
+                v = int(dt.datetime.combine(day, dt.time(), tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp() * 1000)
             elif mode == "fixed":
                 try:
                     d = dt.datetime.strptime(str(rule.get("value"))[:10], "%Y-%m-%d").date()
                 except Exception:
                     log(f"  [飞书] ⚠ 字段「{fname}」的固定日期无效，跳过")
                     continue
-                v = int(dt.datetime.combine(d, dt.time()).timestamp() * 1000)
+                v = int(dt.datetime.combine(d, dt.time(), tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp() * 1000)
             else:
                 continue
         elif mode == "source":
-            v = resolve_source(cfg, str(rule.get("value")), day, fo_box, override)
+            v = resolve_source(cfg, str(rule.get("value")), day, fo_box, override, local_only=local_only)
             if v is None:
                 log(f"  [飞书] ⚠ 字段「{fname}」来源「{rule.get('value')}」当前无数据，跳过")
                 continue
@@ -3342,142 +4166,268 @@ def resolve_record(cfg, rec, day, fo_box=None, override=None):
     return {"name": rec.get("name") or "", "cells": cells}
 
 
-def push_inspection_web(cfg, day, pressures=None, dry=False, only_ids=None):
-    """按任务列表登记（pressures 仅作为 BI/FR 调度压力的兜底来源）"""
-    tasks = [t for t in load_tasks(cfg)
-             if t.get("records") and (only_ids is None or t.get("id") in only_ids)]
-    if not tasks:
-        raise RuntimeError("没有可执行的飞书填报任务（请先在⑥区块添加任务）")
-    enabled = [t for t in tasks if t.get("enabled")]
-    if only_ids is None and not enabled:
-        raise RuntimeError("所有飞书填报任务都未启用")
-
-    fe = FeishuWeb(cfg.get("feishu_web") or {})
-    ledger = load_feishu_ledger()
-    key = day.isoformat()
-    done, ids = ledger_read_day(ledger, key)
-    fo_box = [None]
-    total = 0
-    started = False
-    cfg_dirty = False        # 写成功后是否需要把字段缓存回填到配置
+def _feishu_tasks_readonly(cfg):
+    import copy
+    snapshot = copy.deepcopy(cfg)
+    if "feishu_tasks" in snapshot:
+        tasks = snapshot["feishu_tasks"]
+        if not isinstance(tasks, list):
+            raise ValueError("飞书任务配置须为列表")
+    else:
+        tasks = migrate_feishu_tasks(snapshot)
+        snapshot["feishu_tasks"] = tasks
     for task in tasks:
-        if only_ids is None and not task.get("enabled"):
-            continue
-        app, tid, vid = _task_table_meta(task.get("base_url"))
-        if not tid:
-            log(f"  [飞书/{task.get('name')}] ⚠ 任务里没解析出 table_id，跳过")
-            continue
-        t = dict(task, app=app, table_id=tid, view_id=task.get("view_id") or vid)
-        done_names = set(done.get(task["id"]) or [])
-        recs = [r for r in task["records"] if (r.get("name") or "") not in done_names]
-        if not recs:
-            log(f"  [飞书/{task.get('name')}] 今天已登记过，跳过")
-            continue
-        if not started:
-            mode = fe.ensure_browser(t["base_url"])
-            log(f"[飞书] 浏览器 {mode}（端口 {fe.port}）")
-            fe.connect(t["base_url"])
-            err = fe.page_error()          # 链接打不开/无权限 → 说清楚，别让用户猜
-            if err:
-                log(f"  [飞书/{task.get('name')}] ❌ {err}")
-                continue
-            try:
-                fe.wait_params()
-            except Exception as ex:
-                log(f"  [飞书/{task.get('name')}] ⚠ {ex}")
-                continue
-            started = True
-        if not fe.goto_table(t):
-            err = fe.page_error()
-            if err:
-                log(f"  [飞书/{task.get('name')}] ❌ {err}")
-                continue
-            log(f"  [飞书/{task.get('name')}] ⚠ 未取到该表版本号（页面未加载完/未登录），本次跳过")
-            continue
-        planned = [resolve_record(cfg, r, day, fo_box, pressures) for r in recs]
-        try:
-            res = fe.write_task_records(t, day, planned, dry=dry)
-        except Exception as ex:
-            log(f"  [飞书/{task.get('name')}] ❌ 写入异常：{ex}")
-            continue
-        ok_names = [n for n, _r, ok in res if ok]
-        if getattr(fe, "last_missing", None):
-            log(f"  [飞书/{task.get('name')}] ⚠ 有 {len(fe.last_missing)} 个字段没写进去："
-                f"{'；'.join(fe.last_missing[:6])}"
-                f"（常见原因：选项名在当前表格里不存在，请点「编辑」看提示或重新解析表格）")
-        if not dry and ok_names:
-            done[task["id"]] = sorted(done_names | set(ok_names))
-            ids.setdefault(task["id"], [])
-            ids[task["id"]] += [r for _n, r, ok in res if ok and r]
-            ledger_write_day(ledger, key, done, ids)
-            save_feishu_ledger(ledger)
-            if not task.get("schema") and fe.last_schema:
-                task["schema"] = fe.last_schema      # 顺手把字段缓存回填给任务，下次编辑免解析
-                cfg_dirty = True
-        total += len(ok_names)
-    if cfg_dirty and not dry:
-        try:
-            save_config(cfg)
-            log("[飞书] 已把本次解析到的字段缓存写入任务（下次编辑不用重新解析）")
-        except Exception as ex:
-            log(f"[飞书] 字段缓存回填失败（不影响登记）：{ex}")
-    if started and not dry and total:
-        try:
-            fe.page.js("setTimeout(()=>location.reload(),800);'ok'")
-            log("[飞书] 已刷新页面（浏览器里可直接看到新行）")
-        except Exception:
-            pass
-    return total
+        if not isinstance(task, dict) or not isinstance(task.get("records", []), list):
+            raise ValueError("飞书任务须为对象，records 须为列表")
+        if any(not isinstance(record, dict) for record in task.get("records", [])):
+            raise ValueError("飞书任务记录须为对象")
+        _ensure_record_ids(task)
+    normalize_source_labels(snapshot)
+    return tasks
 
 
-def undo_inspection_web(cfg, day, dry=False, only_ids=None):
-    """撤销某天已登记的行（按本地台账记录的 recordId 删除）"""
-    web = cfg.get("feishu_web") or {}
+def _feishu_target(task):
+    url = str(task.get("base_url") or "").strip()
+    u = urllib.parse.urlsplit(url)
+    host = (u.hostname or "").lower()
+    app, tid, vid = _task_table_meta(url)
+    vid = task.get("view_id") or vid
+    if u.scheme != "https" or not host.endswith(".feishu.cn") or u.username or u.password:
+        raise ValueError("飞书目标须为 https://租户.feishu.cn/base/... 的完整表格链接")
+    if not app or not tid or not vid or "YOUR_" in url:
+        raise ValueError("飞书目标链接缺少有效的 base、table 或 view 参数，请重新解析表格")
+    return {"url": url, "host": host, "app": app, "table_id": tid, "view_id": vid}
+
+
+def _feishu_record_key(task, index, target):
+    # 记录名称可修改；索引用于兼容旧任务，无名称时也不会混淆多行。
+    stable_id = (task.get("records") or [])[index].get("id") or str(index)
+    raw = [target["host"], target["app"], target["table_id"], str(task.get("id")), stable_id]
+    return hashlib.sha256(json.dumps(raw, ensure_ascii=False).encode()).hexdigest()
+
+
+def preview_inspection_web(cfg, day, pressures=None, only_ids=None):
+    """仅查看本地配置/累计/台账；不启动浏览器、不采集、不写任何文件。"""
+    tasks = [t for t in _feishu_tasks_readonly(cfg) if t.get("records") and
+             (t.get("enabled") if only_ids is None else t.get("id") in only_ids)]
+    if not tasks:
+        raise RuntimeError("没有可执行的飞书填报任务，请先添加并启用任务")
     ledger = load_feishu_ledger()
-    key = day.isoformat()
-    done, ids = ledger_read_day(ledger, key)
-    if not any(ids.values()):
-        raise RuntimeError(f"本地台账里没有 {key} 的 recordId 记录，无法撤销"
-                           f"（只有工具写入的行才能撤销）")
-    tasks = {t.get("id"): t for t in load_tasks(cfg)}
-    fe = FeishuWeb(web)
-    started = False
-    removed = 0
-    for tid_key, rec_ids in list(ids.items()):
-        rec_ids = [r for r in rec_ids if r]
-        if not rec_ids:
-            continue
-        if only_ids is not None and tid_key not in only_ids:
-            continue
-        task = tasks.get(tid_key)
-        if not task:
-            log(f"  [飞书] ⚠ 台账里的任务 {tid_key} 已不存在，无法撤销")
-            continue
-        app, table_id, vid = _task_table_meta(task.get("base_url"))
-        t = dict(task, app=app, table_id=table_id, view_id=task.get("view_id") or vid)
-        if not started:
-            fe.ensure_browser(t["base_url"])
-            fe.connect(t["base_url"])
-            fe.wait_params()
-            started = True
-        if not fe.goto_table(t):
-            log(f"  [飞书/{task.get('name')}] ⚠ 未取到该表版本号，跳过撤销")
-            continue
-        n = fe.del_records(table_id, rec_ids, view_id=t.get("view_id"), dry=dry,
-                           app=app)
-        removed += n
-        if not dry:
-            done[tid_key] = []
-            ids[tid_key] = []
-    if not dry:
-        ledger_write_day(ledger, key, done, ids)
-        save_feishu_ledger(ledger)
-    if started and not dry and removed:
+    done, _ids = ledger_read_day(ledger, day.isoformat())
+    operations = (ledger.get(day.isoformat()) or {}).get("operations") or {}
+    # New confirmations also populate content. Only unmatched names are legacy entries.
+    modern_names = {(op.get("task_id"), op.get("record_name")) for op in operations.values()
+                    if op.get("state") == "confirmed"}
+    rows, warnings, task_ids = [], [], set()
+    for task in tasks:
+        tid_key = task.get("id")
+        if not tid_key or tid_key in task_ids:
+            raise ValueError("任务 ID 缺失或重复，请重新保存任务")
+        task_ids.add(tid_key)
+        target = _feishu_target(task)
+        for index, rec in enumerate(task["records"]):
+            check_cancelled()
+            planned = resolve_record(cfg, rec, day, override=pressures, local_only=True)
+            fields = planned["cells"]
+            missing = [fname for fname, rule in (rec.get("values") or {}).items()
+                       if (rule or {}).get("mode", "skip") != "skip" and fname not in fields]
+            if not fields:
+                missing.append("无可填报字段")
+            key = _feishu_record_key(task, index, target)
+            old = operations.get(key) or {}
+            status = "待填报"
+            if key in operations and old.get("state") not in ("confirmed", "deleted"):
+                status = "待核对"
+                warnings.append("%s / %s 上次操作结果待核对，已阻止重复执行" %
+                                (task.get("name"), planned["name"]))
+            elif old.get("state") == "confirmed" or (
+                    not old and planned["name"] in done.get(tid_key, ())
+                    and (tid_key, planned["name"]) not in modern_names):
+                status = "今日已登记"
+            if missing:
+                warnings.append("%s / %s 缺少：%s；请先采集或修正配置，再重新预览" %
+                                (task.get("name"), planned["name"], "、".join(missing)))
+            rows.append({"task_id": tid_key, "task_name": task.get("name") or tid_key,
+                         "record_name": planned["name"], "target": target["url"],
+                         "table_id": target["table_id"], "view_id": target["view_id"],
+                         "fields": fields, "status": status, "missing": missing,
+                         "ledger_version": [old.get(k) for k in ("state", "record_id", "updated")],
+                         "record_key": key, "index": index})
+    return {"date": day.isoformat(), "rows": rows, "warnings": warnings}
+
+
+def push_inspection_web(cfg, day, pressures=None, dry=False, only_ids=None, expected_preview=None):
+    """提交已确认的本地预览；逐行先记台账，回执不明确时停止并阻止重放。"""
+    if dry:
+        preview = preview_inspection_web(cfg, day, pressures, only_ids)
+        for row in preview["rows"]:
+            log("[飞书预览] %s / %s → %s；%s；字段=%s" %
+                (row["task_name"], row["record_name"], row["target"], row["status"], row["fields"]))
+        for warning in preview["warnings"]:
+            log("[飞书预览] " + warning)
+        return 0
+    if not expected_preview:
+        raise RuntimeError("请先预览飞书目标与全部字段，明确确认后再执行填报")
+    with FileLock("feishu-write"):
+        preview = preview_inspection_web(cfg, day, pressures, only_ids)
+        if expected_preview.get("date") != day.isoformat():
+            raise RuntimeError("填报日期已变化，请重新预览并确认")
+        expected = {r["record_key"]: r for r in expected_preview.get("rows", [])}
+        if set(expected) != {r["record_key"] for r in preview["rows"]}:
+            raise RuntimeError("填报任务已变化，请重新预览并确认")
+        for row in preview["rows"]:
+            old = expected[row["record_key"]]
+            if any(old.get(k) != row.get(k) for k in ("target", "view_id", "fields", "record_name")):
+                raise RuntimeError("填报内容已变化，请重新预览并确认")
+            if row["status"] == "待核对":
+                raise RuntimeError("上次填报结果待核对，请核对台账中的原目标和 recordId；禁止自动重试")
+            if row["missing"]:
+                raise RuntimeError("预览中有缺失数据或无效字段，请先修正再填报")
+        if all(row["status"] == "今日已登记" for row in preview["rows"]):
+            return 0
+        if any(expected[row["record_key"]].get(k) != row[k]
+               for row in preview["rows"] for k in ("status", "ledger_version")):
+            raise RuntimeError("填报台账已变化，请重新预览并确认")
+        ledger = load_feishu_ledger()
+        date_key = day.isoformat()
+        done, ids = ledger_read_day(ledger, date_key)
+        day_record = ledger.setdefault(date_key, {})
+        if "content" not in day_record and "ids" not in day_record:
+            ledger_write_day(ledger, date_key, done, ids)
+            day_record = ledger[date_key]
+        operations = day_record.setdefault("operations", {})
+        tasks = {t["id"]: t for t in _feishu_tasks_readonly(cfg)}
+        fe = None
+        total = 0
         try:
-            fe.page.js("setTimeout(()=>location.reload(),800);'ok'")
-        except Exception:
-            pass
-    return removed
+            for row in preview["rows"]:
+                check_cancelled()
+                if row["status"] == "今日已登记":
+                    log("[飞书] %s / %s 今日已登记，跳过" % (row["task_name"], row["record_name"]))
+                    continue
+                task = tasks[row["task_id"]]
+                target = _feishu_target(task)
+                t = dict(task, app=target["app"], table_id=target["table_id"], view_id=target["view_id"])
+                if fe is None:
+                    fe = FeishuWeb(cfg.get("feishu_web") or {})
+                    fe.ensure_browser(target["url"])
+                    fe.connect(target["url"])
+                    error = fe.page_error()
+                    if error:
+                        raise RuntimeError(error)
+                    fe.wait_params()
+                if not fe.goto_table(t):
+                    raise RuntimeError(fe.page_error() or "飞书页面未就绪，尚未发送本条记录")
+                def journal(state, name, record_id):
+                    operations[row["record_key"]] = {
+                        "task_id": row["task_id"], "record_name": name, "record_id": record_id,
+                        "target": target, "state": state, "fields": row["fields"],
+                        "updated": dt.datetime.now(dt.timezone.utc).isoformat()}
+                    if state == "confirmed":
+                        done.setdefault(row["task_id"], set()).add(name)
+                        ids.setdefault(row["task_id"], []).append(record_id)
+                        ledger_write_day(ledger, date_key, done, ids)
+                    save_feishu_ledger(ledger)
+                result = fe.write_task_records(t, day, [{"name": row["record_name"],
+                                                         "cells": row["fields"]}], journal=journal)
+                if len(result) != 1 or result[0][2] is not True:
+                    raise RuntimeError("本条未拿到完整成功回执，请核对台账")
+                total += 1
+        finally:
+            if fe and fe.page:
+                fe.page.close()
+        return total
+
+
+def preview_undo_inspection_web(day, only_ids=None):
+    ledger = load_feishu_ledger()
+    rec = ledger.get(day.isoformat()) or {}
+    rows = []
+    for key, op in (rec.get("operations") or {}).items():
+        if op.get("state") == "deleted" or (only_ids is not None and op.get("task_id") not in only_ids):
+            continue
+        rows.append(dict(op, record_key=key))
+    if not rows:
+        raise RuntimeError("没有带原始目标的可撤销台账；旧台账须在飞书里核对后手工处理")
+    return {"date": day.isoformat(), "rows": rows}
+
+
+def validate_undo_rows(rows):
+    for row in rows:
+        target = row.get("target")
+        if (row.get("state") != "confirmed" or not row.get("task_id") or
+                "record_name" not in row or not str(row.get("record_id") or "").strip() or
+                not isinstance(target, dict) or
+                not all(target.get(k) for k in ("url", "app", "table_id", "view_id"))):
+            raise RuntimeError("存在待核对或缺少原始目标、记录 ID 的记录，整批撤销已阻止")
+        try:
+            original = _feishu_target({"base_url": target["url"], "view_id": target["view_id"]})
+        except ValueError as ex:
+            raise RuntimeError("请核对原始目标，整批撤销已阻止") from ex
+        if any(target[k] != original[k] for k in ("app", "table_id")):
+            raise RuntimeError("原始表格与台账不一致，请核对后再撤销")
+
+
+def undo_inspection_web(cfg, day, dry=False, only_ids=None, expected_preview=None):
+    """仅按台账原目标撤销；任务后来换表不会将旧 recordId 发送到新表。"""
+    preview = preview_undo_inspection_web(day, only_ids)
+    if dry:
+        for row in preview["rows"]:
+            log("[撤销预览] %s → %s；recordId=%s；状态=%s" %
+                (row.get("record_name"), (row.get("target") or {}).get("url"),
+                 row.get("record_id"), row.get("state")))
+        return 0
+    if expected_preview != preview:
+        raise RuntimeError("请先预览撤销目标和 recordId，明确确认后再执行")
+    with FileLock("feishu-write"):
+        if preview_undo_inspection_web(day, only_ids) != preview:
+            raise RuntimeError("台账已变化，请重新预览并确认")
+        # Validate the complete selection before opening a browser or deleting any row.
+        validate_undo_rows(preview["rows"])
+        ledger = load_feishu_ledger()
+        date_key = day.isoformat()
+        done, ids = ledger_read_day(ledger, date_key)
+        operations = ledger[date_key]["operations"]
+        fe = None
+        removed = 0
+        uncertain = 0
+        try:
+            for row in preview["rows"]:
+                check_cancelled()
+                target = row["target"]
+                task = dict(base_url=target["url"], app=target["app"], table_id=target["table_id"],
+                            view_id=target["view_id"])
+                if fe is None:
+                    fe = FeishuWeb(cfg.get("feishu_web") or {})
+                    fe.ensure_browser(target["url"])
+                    fe.connect(target["url"])
+                    fe.wait_params()
+                if not fe.goto_table(task):
+                    raise RuntimeError(fe.page_error() or "原始目标未就绪，尚未撤销")
+                operations[row["record_key"]]["state"] = "deleting"
+                save_feishu_ledger(ledger)
+                uncertain = 1
+                count = fe.del_records(target["table_id"], [row["record_id"]],
+                                       view_id=target["view_id"], app=target["app"])
+                if count != 1:
+                    raise RuntimeError("未收到单条删除回执")
+                operations[row["record_key"]]["state"] = "deleted"
+                done.get(row["task_id"], set()).discard(row["record_name"])
+                ids[row["task_id"]] = [i for i in ids.get(row["task_id"], []) if i != row["record_id"]]
+                ledger_write_day(ledger, date_key, done, ids)
+                save_feishu_ledger(ledger)
+                removed += 1
+                uncertain = 0
+        except Exception as ex:
+            msg = (f"撤销中止，已确认删除 {removed} 条，待核对 {uncertain} 条，"
+                   f"未尝试 {len(preview['rows']) - removed - uncertain} 条。{redact(ex)}")
+            if isinstance(ex, TaskCancelled):
+                raise TaskCancelled(msg) from ex
+            raise RuntimeError(msg) from ex
+        finally:
+            if fe and fe.page:
+                fe.page.close()
+        return removed
 
 
 def ledger_read_day(ledger, key):
@@ -3491,121 +4441,129 @@ def ledger_read_day(ledger, key):
 
 
 def ledger_write_day(ledger, key, content, ids):
+    operations = (ledger.get(key) or {}).get("operations")
     ledger[key] = {"content": {e: sorted(v) for e, v in content.items() if v},
                    "ids": {e: list(v) for e, v in ids.items() if v}}
+    if operations is not None:
+        ledger[key]["operations"] = operations
 
 
 def clear_ledger_day(day):
     """作废某天的台账记录（表格里的行已被手工删除时用，之后可重新登记）"""
     led = load_feishu_ledger()
+    if any(op.get("state") != "deleted" for op in
+           ((led.get(day.isoformat()) or {}).get("operations") or {}).values()):
+        raise RuntimeError("台账含已确认或待核对的写入，禁止清除后重放。请先核对原目标与 recordId。")
     led.pop(day.isoformat(), None)
     save_feishu_ledger(led)
     return day.isoformat()
 
 
 if _TK_OK:
-    class TaskEditor(tk.Toplevel):
+    class TaskEditor(ModalWindow):
         """添加/编辑一个飞书填报任务：解析表格 → 添加一行 → 就地逐字段配取值 → 保存"""
 
         def __init__(self, master, task=None):
-            super().__init__(master)
-            self.title("飞书填报任务")
+            self._destroyed = False
+            super().__init__(master, "飞书填报任务", 1020, 720, (700, 480))
             self.result = None
+            from fineops_runtime import TaskController
+            self._parse_controller = TaskController()
+            self._parse_poll_id = None
+            self._close_after_parse = False
+            self._destroyed = False
+            self.protocol("WM_DELETE_WINDOW", self._request_close)
             src = task or {}
             self.schema = src.get("schema") or {"fields": {}, "options": {}}
             if not isinstance(self.schema.get("fields"), dict):
                 self.schema = {"fields": {}, "options": {}}
-            self.records = [{"name": r.get("name") or "", "values": dict(r.get("values") or {})}
-                            for r in (src.get("records") or [])]
+            self.records = [{"id": str(r.get("id") or i), "name": r.get("name") or "",
+                             "values": copy.deepcopy(r.get("values") or {})}
+                            for i, r in enumerate(src.get("records") or [])]
             self.cur = 0
             self.base_url = src.get("base_url", "")
-            self.table_name = src.get("table_name", "")
+            self.table_name = src.get("table_name") or ""
             self._orig_id = src.get("id") or ""
             self._rows = {}            # fname -> {"kind", "widgets", "vars"}
 
-            pad = dict(padx=6, pady=4)
-            # 顶部：任务名 / 链接 / 解析（独立 frame，不和左右两栏共享列宽）
-            top = ttk.Frame(self); top.pack(side="top", fill="x", padx=8, pady=(8, 0))
-            ttk.Label(top, text="任务名").grid(row=0, column=0, sticky="e", **pad)
-            self.e_name = ttk.Entry(top, width=30)
-            self.e_name.grid(row=0, column=1, sticky="we", **pad)
-            self.v_on = tk.BooleanVar(value=bool(src.get("enabled", True)))
-            ttk.Checkbutton(top, text="启用（每天自动执行）", variable=self.v_on).grid(
-                row=0, column=2, sticky="w", **pad)
-            self.e_name.insert(0, src.get("name") or "新任务")
-
-            ttk.Label(top, text="表格链接").grid(row=1, column=0, sticky="e", **pad)
-            self.e_url = ttk.Entry(top, width=46)
-            self.e_url.grid(row=1, column=1, sticky="we", **pad)
-            self.e_url.insert(0, self.base_url)
-            ttk.Button(top, text="解析表格", command=self.parse_table).grid(
-                row=1, column=2, **pad)
-            self.lbl = ttk.Label(top, text="（填好链接后点「解析表格」）")
-            self.lbl.grid(row=2, column=0, columnspan=3, sticky="w", **pad)
+            self.bind("<Escape>", lambda _: self._request_close())
+            self.grid_columnconfigure(0, weight=1)
+            self.grid_rowconfigure(1, weight=1)
+            header = ctk.CTkFrame(self, fg_color="transparent")
+            header.grid(row=0, column=0, sticky="ew", padx=22, pady=(20, 12))
+            label(header, "飞书填报任务", 22, bold=True).pack(anchor="w")
+            label(header, "解析目标表格，再为每条记录配置字段取值。保存任务后仍需预览确认填报。", 12, SUB).pack(anchor="w", pady=(4, 0))
+            content = ctk.CTkScrollableFrame(self, fg_color=BG, corner_radius=0)
+            content.grid(row=1, column=0, sticky="nsew", padx=22)
+            content.grid_columnconfigure(0, weight=1)
+            self.f_canvas = content._parent_canvas
+            self.summary = Button(content, "", self._toggle_target, height=38)
+            self.summary.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+            frame, top = card(content)
+            self.target_panel = frame
+            frame.grid(row=1, column=0, sticky="ew", pady=(0, 12))
             top.grid_columnconfigure(1, weight=1)
-
-            # 底部按钮（先 pack 占住底边）
-            bbar = ttk.Frame(self)
-            bbar.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
-            ttk.Button(bbar, text="保存任务", command=self.save).pack(side="right", padx=4)
-            ttk.Button(bbar, text="取消", command=self.destroy).pack(side="right", padx=4)
-
-            # 主体：左（记录列表）+ 右（字段取值，吃掉全部剩余宽度）
-            body = ttk.Frame(self)
-            body.pack(side="top", fill="both", expand=True, padx=8, pady=4)
-
-            lf = ttk.LabelFrame(body, text="要写入的行（一行 = 一条记录）")
-            lf.pack(side="left", anchor="nw", fill="y", padx=(0, 6))
-            self.lb = tk.Listbox(lf, width=16, height=12, exportselection=False)
-            self.lb.pack(side="top", fill="both", expand=True, padx=4, pady=4)
+            label(top, "任务名称", 12, SUB).grid(row=0, column=0, sticky="w", padx=(0, 12), pady=5)
+            self.e_name = Entry(top, width=300)
+            self.e_name.grid(row=0, column=1, sticky="ew", pady=5)
+            self.e_name.insert(0, src.get("name") or "新任务")
+            self.v_on = tk.BooleanVar(self, value=bool(src.get("enabled", True)))
+            CheckBox(top, text="启用任务", variable=self.v_on).grid(row=0, column=2, padx=(16, 0))
+            label(top, "表格链接", 12, SUB).grid(row=1, column=0, sticky="w", padx=(0, 12), pady=5)
+            self.e_url = Entry(top)
+            self.e_url.grid(row=1, column=1, sticky="ew", pady=5)
+            self.e_url.insert(0, self.base_url)
+            self.parse_button = Button(top, "解析表格", self.parse_table, width=108)
+            self.parse_button.grid(row=1, column=2, padx=(16, 0))
+            self.lbl = label(top, "填好链接后点击“解析表格”；已有字段缓存时可直接编辑。", 12, SUB, wraplength=740, justify="left")
+            self.lbl.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+            top.bind("<Configure>", lambda e: self.lbl.configure(wraplength=max(200, e.width-12)), add="+")
+            body = ctk.CTkFrame(content, fg_color="transparent")
+            body.grid(row=2, column=0, sticky="nsew")
+            body.grid_columnconfigure(1, weight=1)
+            body.grid_rowconfigure(0, weight=1)
+            left, lf = card(body, "填报记录", "一行对应一条记录")
+            left.grid(row=0, column=0, sticky="new", padx=(0, 12))
+            lf.grid_rowconfigure(0, weight=1)
+            self.lb = tk.Listbox(lf, width=17, height=5, exportselection=False,
+                                 bg=CARD, fg=TEXT, font=(FONT, 11), relief="flat", borderwidth=0,
+                                 highlightthickness=0, selectbackground=SOFT, selectforeground=PRIMARY)
+            self.lb.grid(row=0, column=0, sticky="nsew")
             self.lb.bind("<<ListboxSelect>>", lambda e: self.on_pick())
-            bf = ttk.Frame(lf); bf.pack(fill="x", padx=4, pady=(0, 4))
-            for i, (txt, cmd) in enumerate((("添加行", self.add_record),
-                                            ("复制", self.copy_record),
-                                            ("改名", self.rename_record),
-                                            ("删除", self.del_record))):
-                ttk.Button(bf, text=txt, command=cmd, width=5).grid(
-                    row=i // 2, column=i % 2, sticky="we", padx=2, pady=2)
-            bf.grid_columnconfigure(0, weight=1)
-            bf.grid_columnconfigure(1, weight=1)
-
-            rf = ttk.LabelFrame(body, text="当前这一行的字段取值")
-            rf.pack(side="left", fill="both", expand=True)
-            self.row_lbl = ttk.Label(rf, text="（先解析表格）")
-            self.row_lbl.pack(side="top", anchor="w", padx=4, pady=(2, 0))
-            wrap = ttk.Frame(rf); wrap.pack(fill="both", expand=True, padx=2, pady=2)
-            self.f_canvas = tk.Canvas(wrap, highlightthickness=0, borderwidth=0)
-            vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.f_canvas.yview)
-            self.f_canvas.configure(yscrollcommand=vsb.set)
-            hsb = ttk.Scrollbar(wrap, orient="horizontal", command=self.f_canvas.xview)
-            self.f_canvas.configure(xscrollcommand=hsb.set)
-            vsb.pack(side="right", fill="y")
-            hsb.pack(side="bottom", fill="x")
-            self.f_canvas.pack(side="left", fill="both", expand=True)
-            self.f_inner = ttk.Frame(self.f_canvas)
-            self._fwin = self.f_canvas.create_window((0, 0), window=self.f_inner, anchor="nw")
-            self.f_inner.bind("<Configure>",
-                              lambda e: self.f_canvas.configure(
-                                  scrollregion=self.f_canvas.bbox("all")))
-            # 内容比可视区宽时保留内容宽度 → 横向滚动条可用
-            self.f_canvas.bind(
-                "<Configure>",
-                lambda e: self.f_canvas.itemconfigure(
-                    self._fwin, width=max(e.width, self.f_inner.winfo_reqwidth())))
-            self.f_canvas.bind("<MouseWheel>",
-                               lambda e: self.f_canvas.yview_scroll(
-                                   -3 if e.delta > 0 else 3, "units"))
-
-            self.f_canvas.bind("<MouseWheel>", self._wheel_fields)
-            self.lb.bind("<MouseWheel>", self._wheel_list)
+            bf = ctk.CTkFrame(lf, fg_color="transparent")
+            bf.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+            for i, (txt, cmd) in enumerate((("添加行", self.add_record), ("复制", self.copy_record),
+                                           ("改名", self.rename_record), ("删除", self.del_record))):
+                Button(bf, txt, cmd, width=76, height=32, kind="quiet").grid(row=i//2, column=i%2, padx=2, pady=2)
+            self._deleted = []
+            self.undo_button = Button(bf, "撤销删行", self.undo_delete, height=32, state="disabled")
+            self.undo_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=3)
+            right, rf = card(body, "字段取值")
+            right.grid(row=0, column=1, sticky="nsew")
+            rf.grid_rowconfigure(1, weight=1)
+            self.row_lbl = label(rf, "先解析目标表格", 12, SUB)
+            self.row_lbl.grid(row=0, column=0, sticky="w", pady=(0, 8))
+            self.f_inner = ctk.CTkFrame(rf, fg_color=CARD, corner_radius=0)
+            self.f_inner.grid(row=1, column=0, sticky="nsew")
+            self.f_inner.grid_columnconfigure(0, weight=1)
+            self.bind("<FocusIn>", self._reveal_focus, add="+")
+            bbar = ctk.CTkFrame(self, fg_color="transparent")
+            bbar.grid(row=2, column=0, sticky="ew", padx=22, pady=18)
+            self.save_button = Button(bbar, "保存任务", self.save, kind="primary", width=116)
+            self.save_button.pack(side="right")
+            self.close_button = Button(bbar, "取消", self._request_close, width=92)
+            self.close_button.pack(side="right", padx=10)
+            self.cancel_parse_button = Button(bbar, "取消解析", self._cancel_parse, kind="quiet", state="disabled")
+            self.cancel_parse_button.pack(side="left")
 
             self.refresh_records()
+            dup = miss = []
             cached_tid = (self.schema or {}).get("table_id") or ""
             now_tid = _task_table_meta(self.base_url or "")[1] if self.base_url else ""
             if self.schema.get("fields") and cached_tid and now_tid and cached_tid != now_tid:
                 # 缓存是另一张表的字段（换过链接）→ 不能拿来配，要求重新解析
                 self.schema = {"fields": {}, "options": {}}
-                self.lbl.config(text="⚠ 缓存里的字段属于另一张表（链接换过了），请点「解析表格」重新解析")
+                self.lbl.configure(text="⚠ 缓存里的字段属于另一张表（链接换过了），请点「解析表格」重新解析")
             elif self.schema.get("fields"):
                 # 任务里带了字段缓存 → 直接可用，不必重新解析
                 self._build_field_rows()
@@ -3617,82 +4575,191 @@ if _TK_OK:
                        if n.endswith(")") and "(" in n
                        and field_kind(f.get("type")) != "unsupported"]
                 if dup:
-                    self.lbl.config(
+                    self.lbl.configure(
                         text="⚠ 缓存里的字段有重名（%s…），可能混进了同一文档里其它表的字段，"
                              "请点「解析表格」刷新一次" % "、".join(dup[:3]))
                 else:
-                    self.lbl.config(
+                    self.lbl.configure(
                         text="✅ 已用缓存的 %d 个字段，可直接配置%s；字段有变动时点「解析表格」刷新"
                              % (len(self.schema["fields"]),
                                 ("（⚠ 缓存里没有：%s）" % "、".join(miss)) if miss else ""))
-            # 窗口尺寸按屏幕自适应（高分屏/缩放设备也显示完整，且不超出屏幕）
-            try:
-                sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-                gw = min(1100, max(680, sw - 120))
-                gh = min(720, max(470, sh - 130))
-                self.geometry("%dx%d+%d+%d" % (
-                    gw, gh, max(10, (sw - gw) // 2), max(10, (sh - gh) // 3)))
-            except Exception:
-                self.geometry("900x640")
-            try:
-                self.minsize(680, 460)
-            except Exception:
-                pass
-            self.transient(master)
-            self.grab_set()
-            try:
-                self.resizable(True, True)
-            except Exception:
-                pass
+            self._toggle_target(bool(self.schema.get("fields") and not (dup or miss)))
+            self._initial = self._draft()
+
+        def _reveal_focus(self, event):
+            canvas = self.f_canvas
+            if not str(event.widget).startswith(str(canvas) + "."):
+                return
+            y = event.widget.winfo_rooty() - canvas.winfo_rooty()
+            if y < 0 or y + event.widget.winfo_height() > canvas.winfo_height():
+                canvas.yview_moveto((canvas.canvasy(0) + y - 40) / max(1, canvas.bbox("all")[3]))
+
+        def _toggle_target(self, collapse=None):
+            count = len(self.schema.get("fields", {}))
+            if collapse is None:
+                collapse = bool(self.target_panel.winfo_manager()) and count > 0
+            if self._parse_controller.busy:
+                collapse = False
+            name = self.e_name.get().strip() or "未命名任务"
+            if collapse:
+                self.target_panel.grid_remove()
+                text = f"{name[:16]} · {self.table_name[:12] or '目标表'} · {count} 个字段　展开编辑 ▾"
+            else:
+                self.target_panel.grid()
+                text = "任务与目标　收起 ▴" if count else "任务与目标 · 请先解析表格"
+            self.summary.configure(text=text, state="normal" if count else "disabled")
+
+        def _draft(self):
+            # Compare effective rules, so merely visiting an unconfigured row is not an edit.
+            records = copy.deepcopy(self.records)
+            if self._rows and 0 <= self.cur < len(records):
+                records[self.cur]["values"] = self._current_values()
+            for record in records:
+                for key, field in self.schema.get("fields", {}).items():
+                    kind = field_kind(field.get("type"))
+                    if kind not in ("readonly", "unsupported"):
+                        record["values"].setdefault(key, {"kind": kind, "mode": "today" if kind == "date" else "skip"})
+            return self.e_name.get(), self.e_url.get(), self.v_on.get(), self.schema, records
 
         # ---------- 解析 ----------
-        def parse_table(self):
-            url = self.e_url.get().strip()
-            if not url:
-                messagebox.showinfo("飞书", "请先填表格链接")
+        def _set_parsing(self, busy):
+            state = "disabled" if busy else "normal"
+            self.parse_button.configure(state=state)
+            self.save_button.configure(state=state)
+            self.e_url.configure(state=state)
+            self.cancel_parse_button.configure(state="normal" if busy else "disabled")
+
+        def _cancel_parse(self):
+            if self._parse_controller.busy:
+                self._parse_controller.cancel()
+                self.cancel_parse_button.configure(state="disabled")
+                self.lbl.configure(text="正在取消解析，请等待当前请求结束 …")
+
+        def _request_close(self):
+            if self._parse_controller.busy:
+                if not self._close_after_parse and messagebox.askyesno(
+                        "取消解析", "表格解析仍在进行。取消解析并放弃未保存的修改？", parent=self):
+                    self._close_after_parse = True
+                    self.close_button.configure(state="disabled")
+                    self._cancel_parse()
                 return
-            self.lbl.config(text="正在打开浏览器并解析表格 …")
-            cfg = load_config()
+            if self._draft() != self._initial and not messagebox.askyesno(
+                    "放弃修改？", "任务草稿尚未保存，关闭后将丢失本次修改。", parent=self,
+                    confirm_text="放弃修改", cancel_text="继续编辑", danger=True):
+                return
+            self.destroy()
+
+        def destroy(self):
+            if self._destroyed:
+                return
+            if self._parse_controller.busy:
+                self._request_close()
+                return
+            self._destroyed = True
+            if self._parse_poll_id is not None:
+                self.after_cancel(self._parse_poll_id)
+                self._parse_poll_id = None
+            super().destroy()
+
+        def _poll_parse(self):
+            self._parse_poll_id = None
+            if self._destroyed:
+                return
+            controller = self._parse_controller
+            terminal = False
+            while True:
+                try:
+                    kind, _name, value = controller.events.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "progress":
+                    if not controller.cancel_event.is_set():
+                        self.lbl.configure(text=value)
+                    continue
+                terminal = True
+                controller.finish()
+                self._set_parsing(False)
+                if kind == "done":
+                    schema, url, tid = value
+                    if not self._close_after_parse:
+                        self.on_parsed(schema, url, tid)
+                elif kind == "cancelled":
+                    self.lbl.configure(text="解析已取消，可修改链接后重试")
+                elif kind == "error":
+                    self.lbl.configure(text="解析失败：" + value[0])
+                    log("[飞书] 解析表格失败：" + value[0])
+            if terminal and self._close_after_parse:
+                self.destroy()
+                return
+            if controller.busy:
+                self._parse_poll_id = self.after(75, self._poll_parse)
+
+        def parse_table(self):
+            if self._parse_controller.busy or self._destroyed:
+                return False
+            url = self.e_url.get().strip()
+            try:
+                target = _feishu_target({"base_url": url})
+                cfg = copy.deepcopy(load_config())
+            except Exception as ex:
+                messagebox.showinfo("飞书", str(ex), parent=self)
+                return False
+            self.lbl.configure(text="正在打开浏览器并解析表格 …")
+            controller = self._parse_controller
+            events = controller.events
 
             def go():
-                fe = FeishuWeb(cfg.get("feishu_web") or {})
                 last = ""
                 for attempt in range(1, 4):        # 未成功自动重试，最多 3 次
+                    check_cancelled()
+                    fe = FeishuWeb(cfg.get("feishu_web") or {})
                     try:
                         fe.ensure_browser(url)
                         fe.connect(url)
                         err = fe.page_error()      # 链接打不开/无权限 → 重试无意义，直接报错
                         if err:
-                            last = err
-                            break
+                            raise ValueError(err)
                         fe.wait_params(timeout=30)
-                        app, tid, vid = _task_table_meta(url)
+                        tid, vid = target["table_id"], target["view_id"]
                         t = {"base_url": url, "table_id": tid, "view_id": vid, "table_name": ""}
                         if not fe.goto_table(t, wait=30):
                             raise RuntimeError("没等到该表的版本号（页面还在加载/未登录）")
                         err = fe.page_error()
                         if err:
-                            last = err
-                            break
+                            raise ValueError(err)
                         schema = fe.discover_schema(timeout=40, table_id=tid)
                         if not (schema.get("fields") or {}):
                             raise RuntimeError("没解析到字段（页面可能未加载完）")
+                        check_cancelled()
                         close_feishu_browser(fe)   # 成功 → 关掉解析用的浏览器窗口
-                        self.after(0, lambda s=schema: self.on_parsed(s, url, tid))
-                        return
+                        return schema, url, tid
+                    except Cancelled:
+                        raise
+                    except ValueError:
+                        raise
                     except Exception as ex:
                         last = str(ex)
                         log("[飞书] 第 %d 次解析未成功：%s" % (attempt, last))
                         if attempt < 3:
-                            self.after(0, lambda a=attempt: self.lbl.config(
-                                text="第 %d 次解析未成功，自动重试 …" % a))
-                            time.sleep(2)
-                self.after(0, lambda: self.lbl.config(text="❌ 解析失败：" + last))
-                log("[飞书] 解析表格失败：" + last)
-            import threading
-            threading.Thread(target=go, daemon=True).start()
+                            events.put(("progress", "解析表格", "第 %d 次解析未成功，自动重试 …" % attempt))
+                            interruptible_wait(2)
+                    finally:
+                        if fe.page:
+                            try:
+                                fe.page.close()
+                            except Exception:
+                                pass
+                raise RuntimeError("解析表格已重试 3 次：" + last)
+            if not controller.start("解析表格", go):
+                return False
+            self._set_parsing(True)
+            self._parse_poll_id = self.after(75, self._poll_parse)
+            return True
 
         def on_parsed(self, schema, url, tid):
+            self._collect_current()
+            self._deleted.clear()
+            self.undo_button.state(["disabled"])
             self.schema = schema
             self.base_url = url
             if not self.e_url.get().strip():
@@ -3700,13 +4767,15 @@ if _TK_OK:
                 self.e_url.insert(0, url)
             fl = schema.get("fields") or {}
             self.table_name = tid
-            self.lbl.config(text="✅ 已解析 %d 个字段（解析浏览器已关闭）。左侧「添加行」= 新增一条记录，右侧逐字段配取值。"
+            self.lbl.configure(text="✅ 已解析 %d 个字段（解析浏览器已关闭）。左侧「添加行」= 新增一条记录，右侧逐字段配取值。"
                             % len(fl))
             if not self.records:
-                self.records = [{"name": "记录1", "values": {}}]
+                self.records = [{"id": "r" + uuid.uuid4().hex, "name": "记录1", "values": {}}]
             self._build_field_rows()
             self.refresh_records()
             self._load_current()
+
+            self._toggle_target(True)
 
         # ---------- 滚轮 ----------
         def _wheel_fields(self, ev):
@@ -3742,7 +4811,8 @@ if _TK_OK:
             if 0 <= self.cur < len(self.records):
                 self.lb.selection_clear(0, "end")
                 self.lb.selection_set(self.cur)
-            self.row_lbl.config(text=self._row_title())
+                self.lb.see(self.cur)
+            self.row_lbl.configure(text=self._row_title())
 
         def on_pick(self):
             sel = self.lb.curselection()
@@ -3754,7 +4824,7 @@ if _TK_OK:
         def add_record(self):
             self._collect_current()
             n = len(self.records) + 1
-            rec = {"name": "记录%d" % n, "values": {}}
+            rec = {"id": "r" + uuid.uuid4().hex, "name": "记录%d" % n, "values": {}}
             for fname, f in (self.schema.get("fields") or {}).items():
                 if field_kind(f.get("type")) == "date":
                     rec["values"][fname] = {"mode": "today", "kind": "date"}
@@ -3768,6 +4838,7 @@ if _TK_OK:
                 return
             import copy as _copy
             r = _copy.deepcopy(self.records[self.cur])
+            r["id"] = "r" + uuid.uuid4().hex
             r["name"] = (r.get("name") or "记录") + "-副本"
             self.records.insert(self.cur + 1, r)
             self.cur += 1
@@ -3786,11 +4857,22 @@ if _TK_OK:
         def del_record(self):
             self._collect_current()
             if len(self.records) <= 1:
-                messagebox.showinfo("飞书", "至少保留一条记录")
+                messagebox.showinfo("飞书", "至少保留一条记录", parent=self)
                 return
-            self.records.pop(self.cur)
+            self._deleted.append((self.cur, self.records.pop(self.cur)))
+            self.undo_button.configure(state="normal")
             self.cur = max(0, self.cur - 1)
             self.refresh_records(); self._load_current()
+
+        def undo_delete(self):
+            if not self._deleted:
+                return
+            self._collect_current()
+            self.cur, record = self._deleted.pop()
+            self.records.insert(self.cur, record)
+            self.refresh_records(); self._load_current()
+            if not self._deleted:
+                self.undo_button.configure(state="disabled")
 
         # ---------- 字段行（就地编辑；每个字段两行：①取值方式 ②值输入） ----------
         def _build_field_rows(self):
@@ -3798,107 +4880,75 @@ if _TK_OK:
                 w.destroy()
             self._rows = {}
             fl = self.schema.get("fields") or {}
-            r = 0
-            for fname, f in fl.items():
+            for row, (fname, f) in enumerate(fl.items()):
                 kind = field_kind(f.get("type"))
                 if kind != "unsupported" and f.get("readonly"):
-                    kind = "readonly"              # 我没有编辑权限的字段：不参与配置
+                    kind = "readonly"
                 e = {"kind": kind, "widgets": {}, "vars": {}}
-                ttk.Label(self.f_inner, text=fname, width=10, anchor="w").grid(
-                    row=r, column=0, sticky="nw", padx=(4, 2), pady=(5, 0))
-                ttk.Label(self.f_inner, text=field_type_name(f.get("type")), width=4,
-                          anchor="w").grid(row=r, column=1, sticky="nw", padx=2, pady=(5, 0))
-                box = ttk.Frame(self.f_inner)          # 第 1 行：取值方式
-                box.grid(row=r, column=2, sticky="w", padx=4, pady=(2, 0))
-                vbox = ttk.Frame(self.f_inner)         # 第 2 行：值输入
-                vbox.grid(row=r + 1, column=2, sticky="w", padx=(4, 4), pady=(1, 6))
+                field = ctk.CTkFrame(self.f_inner, fg_color="#F8FAFB", corner_radius=10)
+                field.grid(row=row, column=0, sticky="ew", pady=(0, 10), padx=(0, 6))
+                field.grid_columnconfigure(0, weight=1)
+                field_title = label(field, fname, 14, bold=True, wraplength=320, justify="left")
+                field_title.grid(row=0, column=0, sticky="w", padx=14, pady=(12, 0))
+                field.bind("<Configure>", lambda event, title=field_title: title.configure(wraplength=max(100, event.width-130)), add="+")
+                label(field, field_type_name(f.get("type")), 11, SUB).grid(row=0, column=1, padx=14, pady=(12, 0))
+                box = ctk.CTkFrame(field, fg_color="transparent")
+                box.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(8, 6))
+                vbox = ctk.CTkFrame(field, fg_color="transparent")
+                vbox.grid(row=2, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 12))
+                vbox.grid_columnconfigure(0, weight=1)
                 e["box"] = box
-                if kind == "readonly":
-                    ttk.Label(box, text="— 无编辑权限（只读字段），将留空 —").pack(
-                        side="left", anchor="w")
+                if kind in ("readonly", "unsupported"):
+                    label(box, "无编辑权限，将留空" if kind == "readonly" else field_skip_reason(f.get("type")), 12, SUB, wraplength=350).pack(anchor="w")
                 elif kind == "date":
-                    vm = tk.StringVar(value="today"); e["vars"]["mode"] = vm
-                    vv = tk.StringVar(value=dt.date.today().isoformat()); e["vars"]["val"] = vv
-                    ttk.Radiobutton(box, text="今天", value="today", variable=vm).pack(side="left")
-                    ttk.Radiobutton(box, text="固定", value="fixed", variable=vm).pack(
-                        side="left", padx=(8, 0))
-                    ttk.Radiobutton(box, text="不填", value="skip", variable=vm).pack(
-                        side="left", padx=(8, 0))
-                    ttk.Label(vbox, text="固定日期:").pack(side="left")
-                    ent = ttk.Entry(vbox, textvariable=vv, width=12)
-                    ent.pack(side="left")
-                    ttk.Label(vbox, text="（YYYY-MM-DD）").pack(side="left", padx=6)
+                    vm = tk.StringVar(self, value="today"); e["vars"]["mode"] = vm
+                    vv = tk.StringVar(self, value=dt.date.today().isoformat()); e["vars"]["val"] = vv
+                    for text, value in (("今天", "today"), ("固定日期", "fixed"), ("不填", "skip")):
+                        RadioButton(box, text=text, value=value, variable=vm, width=82).pack(side="left", padx=(0, 4))
+                    ent = Entry(vbox, textvariable=vv)
+                    ent.grid(row=0, column=0, sticky="ew")
+                    label(vbox, "YYYY-MM-DD", 11, SUB).grid(row=1, column=0, sticky="w", pady=(3, 0))
                     e["widgets"]["entry"] = ent
-
-                    def _sync_date(mv=vm, en=ent):
-                        try:
-                            en.config(state=("normal" if mv.get() == "fixed" else "disabled"))
-                        except Exception:
-                            pass
-                    # ⚠ 必须把函数对象固化进 lambda 默认参数：否则所有字段的 trace 都引用
-                    #   循环结束后指向的「最后一个」sync 函数 → 联动错乱（点 A 的 radio 却改 B 的控件）
-                    _f = _sync_date
-                    vm.trace_add("write", lambda *a, fn=_f: fn())
-                    e["sync"] = _f
-                    _f()
+                    def sync_date(mv=vm, en=ent):
+                        en.configure(state="normal" if mv.get() == "fixed" else "disabled")
+                    vm.trace_add("write", lambda *_, fn=sync_date: fn())
+                    e["sync"] = sync_date; sync_date()
                 elif kind == "option":
                     opts = [o.get("name") for o in (f.get("options") or [])]
-                    vv = tk.StringVar(value=""); e["vars"]["val"] = vv
-                    ttk.Label(box, text="选项:").pack(side="left")
-                    ttk.Combobox(box, textvariable=vv, values=["(不填)"] + opts,
-                                 state="readonly", width=24).pack(side="left")
+                    vv = tk.StringVar(self, value=""); e["vars"]["val"] = vv
+                    cb = ComboBox(vbox, textvariable=vv, values=["(不填)"] + opts, state="readonly")
+                    cb.grid(row=0, column=0, sticky="ew")
                     if not opts:
-                        ttk.Label(box, text="⚠ 没解析到选项（加选项后重新解析）").pack(
-                            side="left", padx=6)
+                        label(box, "未解析到选项，请刷新表格字段", 12, SUB).pack(anchor="w")
                 elif kind == "multi":
                     opts = [o.get("name") for o in (f.get("options") or [])]
-                    lst = tk.Listbox(vbox, selectmode="extended",
-                                     height=min(4, max(1, len(opts))), width=24,
-                                     exportselection=False)
-                    for o in opts:
-                        lst.insert("end", o)
-                    lst.pack(side="left", anchor="w")
+                    lst = tk.Listbox(vbox, selectmode="extended", height=min(4, max(1, len(opts))),
+                                     exportselection=False, font=(FONT, 11), bg=CARD, fg=TEXT,
+                                     relief="flat", borderwidth=0, highlightthickness=0,
+                                     selectbackground=SOFT, selectforeground=PRIMARY)
+                    for option in opts: lst.insert("end", option)
+                    lst.grid(row=0, column=0, sticky="ew")
                     e["widgets"]["val"] = lst
-                    ttk.Label(vbox, text="（Ctrl 可多选；不选=不填）").pack(
-                        side="left", padx=6)
+                    label(box, "按 Ctrl 多选；不选表示不填", 12, SUB).pack(anchor="w")
                 elif kind in ("text", "number"):
-                    vm = tk.StringVar(value="manual"); e["vars"]["mode"] = vm
-                    vv = tk.StringVar(value=""); e["vars"]["val"] = vv
-                    vs = tk.StringVar(value=TASK_SOURCE_LABELS[0]); e["vars"]["src"] = vs
-                    ttk.Radiobutton(box, text="自定义", value="manual", variable=vm).pack(
-                        side="left")
-                    ttk.Radiobutton(box, text="指标", value="source",
-                                    variable=vm).pack(side="left", padx=(8, 0))
-                    ttk.Radiobutton(box, text="不填", value="skip", variable=vm).pack(
-                        side="left", padx=(8, 0))
-                    ent = ttk.Entry(vbox, textvariable=vv, width=12)
-                    ent.pack(side="left", padx=(0, 8))
-                    cb = ttk.Combobox(vbox, textvariable=vs, values=TASK_SOURCE_LABELS,
-                                      state="readonly", width=17)
-                    cb.pack(side="left")
-                    e["widgets"]["entry"] = ent
-                    e["widgets"]["cb"] = cb
-
-                    def _sync_txt(mv=vm, en=ent, bx=cb):
-                        try:
-                            m = mv.get()
-                            en.config(state=("normal" if m == "manual" else "disabled"))
-                            bx.config(state=("readonly" if m == "source" else "disabled"))
-                        except Exception:
-                            pass
-                    _f = _sync_txt                   # 同理：把函数对象固化，避免闭包晚绑定
-                    vm.trace_add("write", lambda *a, fn=_f: fn())
-                    e["sync"] = _f
-                    _f()
-                else:
-                    ttk.Label(box, text="— " + field_skip_reason(f.get("type")) + " —").pack(
-                        side="left", anchor="w")
+                    vm = tk.StringVar(self, value="manual"); e["vars"]["mode"] = vm
+                    vv = tk.StringVar(self, value=""); e["vars"]["val"] = vv
+                    vs = tk.StringVar(self, value=TASK_SOURCE_LABELS[0]); e["vars"]["src"] = vs
+                    for text, value in (("固定值", "manual"), ("指标", "source"), ("不填", "skip")):
+                        RadioButton(box, text=text, value=value, variable=vm, width=80).pack(side="left", padx=(0, 4))
+                    ent = Entry(vbox, textvariable=vv)
+                    ent.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+                    cb = ComboBox(vbox, textvariable=vs, values=TASK_SOURCE_LABELS, state="readonly")
+                    cb.grid(row=1, column=0, sticky="ew")
+                    e["widgets"].update(entry=ent, cb=cb)
+                    def sync_value(mv=vm, en=ent, bx=cb):
+                        en.configure(state="normal" if mv.get() == "manual" else "disabled")
+                        bx.configure(state="readonly" if mv.get() == "source" else "disabled")
+                    vm.trace_add("write", lambda *_, fn=sync_value: fn())
+                    e["sync"] = sync_value; sync_value()
                 self._rows[fname] = e
-                r += 2
             if not fl:
-                ttk.Label(self.f_inner, text="（解析表格后这里会列出字段，逐行配置）").grid(
-                    row=0, column=0, columnspan=3, sticky="w", padx=6, pady=6)
-            self._bind_wheel_tree(self.f_inner)
+                label(self.f_inner, "解析表格后，这里将按字段展示取值方式。", 13, SUB, wraplength=330).grid(row=0, column=0, sticky="w", pady=16)
 
         def _row_title(self):
             if not (0 <= self.cur < len(self.records)):
@@ -3912,6 +4962,11 @@ if _TK_OK:
               「用户明确选了不填」和「从未配置」，会被重置成默认值"""
             if not (0 <= self.cur < len(self.records)):
                 return
+            if not self._rows:
+                return
+            self.records[self.cur]["values"] = self._current_values()
+
+        def _current_values(self):
             values = {}
             for fname, e in self._rows.items():
                 kind = e["kind"]
@@ -3945,7 +5000,7 @@ if _TK_OK:
                         rule = {"mode": "source", "kind": kind,
                                 "value": e["vars"]["src"].get()}
                 values[fname] = rule
-            self.records[self.cur]["values"] = values
+            return values
 
         def _load_current(self):
             rec = self.records[self.cur] if (0 <= self.cur < len(self.records)) else {}
@@ -3973,32 +5028,36 @@ if _TK_OK:
                         e["vars"]["src"].set(p[0] if p else TASK_SOURCE_LABELS[0])
                         e["vars"]["val"].set("")
                     else:
-                        e["vars"]["val"].set(str(rule.get("value") or ""))
+                        value = rule.get("value")
+                        e["vars"]["val"].set("" if value is None else str(value))
                 sy = e.get("sync")
                 if sy:                             # 按取值方式灰化/启用值控件
                     sy()
-            self.row_lbl.config(text=self._row_title())
+            self.row_lbl.configure(text=self._row_title())
 
         # ---------- 保存 ----------
         def save(self):
+            if self._parse_controller.busy:
+                self.lbl.configure(text="请等待解析完成，或先取消解析后再保存")
+                return
             self._collect_current()
             name = self.e_name.get().strip() or "未命名任务"
             url = self.e_url.get().strip()
             if not url:
-                messagebox.showinfo("飞书", "请填表格链接")
+                messagebox.showinfo("飞书", "请填表格链接", parent=self)
                 return
             if not self.schema.get("fields"):
-                if not messagebox.askyesno("飞书", "还没解析表格（字段未识别），仍要保存吗？"):
+                if not messagebox.askyesno("飞书", "还没解析表格（字段未识别），仍要保存吗？", parent=self):
                     return
             app, tid, vid = _task_table_meta(url)
             if not tid:
-                messagebox.showinfo("飞书", "链接里没有 table= 参数，请用表格页的完整链接")
+                messagebox.showinfo("飞书", "链接里没有 table= 参数，请用表格页的完整链接", parent=self)
                 return
             records = [r for r in self.records
                        if any((c or {}).get("mode") != "skip"
                               for c in (r.get("values") or {}).values())]
             if not records:
-                messagebox.showinfo("飞书", "至少给一行配置一个要写入的字段（当前每行都是「不填」）")
+                messagebox.showinfo("飞书", "至少给一行配置一个要写入的字段（当前每行都是「不填」）", parent=self)
                 return
             # 校验选项：值必须在该字段自己的选项里，否则执行时会被静默留空
             fl = self.schema.get("fields") or {}
@@ -4016,7 +5075,7 @@ if _TK_OK:
                 if not messagebox.askyesno(
                         "飞书", "以下选项在当前表格的字段里找不到，执行时这一格会留空：\n\n"
                                 + "、".join(sorted(set(bad))[:8])
-                                + "\n\n可点「解析表格」刷新选项后再配。仍要保存吗？"):
+                                + "\n\n可点「解析表格」刷新选项后再配。仍要保存吗？", parent=self):
                     return
             self.result = {
                 "id": self._orig_id or new_task_id(),
@@ -4029,7 +5088,7 @@ if _TK_OK:
             }
             if self.schema.get("fields"):        # 顺手把字段缓存存进任务，下次编辑不用重新解析
                 self.result["schema"] = {
-                    "fields": {n: {"id": f.get("id"), "type": f.get("type"),
+                    "fields": {n: {"id": f.get("id"), "type": f.get("type"), "readonly": bool(f.get("readonly")),
                                    "options": [{"name": o.get("name"), "id": o.get("id")}
                                                for o in (f.get("options") or [])]}
                                for n, f in (self.schema.get("fields") or {}).items()},
@@ -4037,39 +5096,45 @@ if _TK_OK:
                     "table_id": self.schema.get("table_id") or tid,
                 }
             self.destroy()
-    class SimplePrompt(tk.Toplevel):
-        """单行输入小对话框"""
-
+    class SimplePrompt(ModalWindow):
+        """记录名称编辑，与其它应用弹窗共用样式和模态生命周期。"""
         def __init__(self, master, title, initial=""):
-            super().__init__(master)
-            self.title(title)
+            super().__init__(master, title, 500, 290, (380, 250))
             self.result = None
-            pad = dict(padx=8, pady=6)
-            self.e = ttk.Entry(self, width=30)
-            self.e.grid(row=0, column=0, columnspan=2, sticky="we", **pad)
+            label(self, title, 20, bold=True).pack(anchor="w", padx=24, pady=(24, 6))
+            label(self, "用于区分预览中的不同记录。", 12, SUB).pack(anchor="w", padx=24, pady=(0, 16))
+            self.e = Entry(self)
+            self.e.pack(fill="x", padx=24)
             self.e.insert(0, initial)
-            self.e.focus_set()
-            ttk.Button(self, text="确定", command=self.ok).grid(row=1, column=0, sticky="e", **pad)
-            ttk.Button(self, text="取消", command=self.destroy).grid(row=1, column=1, sticky="w", **pad)
-            self.bind("<Return>", lambda e: self.ok())
-            self.transient(master)
-            self.grab_set()
+            footer = ctk.CTkFrame(self, fg_color="transparent")
+            footer.pack(side="bottom", fill="x", padx=24, pady=22)
+            Button(footer, "保存名称", self.ok, kind="primary").pack(side="right")
+            Button(footer, "取消", self.destroy, width=90).pack(side="right", padx=10)
+            self.bind("<Return>", lambda _: self.ok())
+            self.after_idle(self.e.focus_set)
 
         def ok(self):
             self.result = self.e.get().strip()
             self.destroy()
 
-    class RuleEditor(tk.Toplevel):
+    class RuleEditor(ModalWindow):
         """配置单个字段的取值规则"""
 
         def __init__(self, master, fname, field, kind, rule=None):
-            super().__init__(master)
-            self.title(f"字段取值 · {fname}")
+            super().__init__(master, f"字段取值 · {fname}", 740, 520, (540, 380))
+            label(self, "字段取值规则", 22, bold=True).pack(anchor="w", padx=24, pady=(22, 12))
+            footer = ctk.CTkFrame(self, fg_color="transparent")
+            footer.pack(side="bottom", fill="x", padx=24, pady=20)
+            Button(footer, "保存规则", self.ok, kind="primary").pack(side="right")
+            Button(footer, "取消", self.destroy, width=90).pack(side="right", padx=10)
+            body = ctk.CTkScrollableFrame(self, fg_color=CARD, corner_radius=12)
+            body.pack(fill="both", expand=True, padx=24)
+            body.grid_columnconfigure(1, weight=1)
             self.result = None
             self.kind = kind
             rule = rule or {}
             pad = dict(padx=8, pady=5)
-            ttk.Label(self, text=f"字段「{fname}」（{field_type_name(field.get('type'))}）").grid(
+            label(body, text=f"字段「{fname}」（{field_type_name(field.get('type'))}）").grid(
                 row=0, column=0, columnspan=3, sticky="w", **pad)
             self.v_mode = tk.StringVar(value=rule.get("mode") or "skip")
             self.e_val = None
@@ -4077,37 +5142,37 @@ if _TK_OK:
             self.lb = None
 
             if kind == "date":
-                ttk.Radiobutton(self, text="取今天", value="today", variable=self.v_mode).grid(
+                RadioButton(body, text="取今天", value="today", variable=self.v_mode).grid(
                     row=1, column=0, sticky="w", **pad)
-                ttk.Radiobutton(self, text="固定日期", value="fixed", variable=self.v_mode).grid(
+                RadioButton(body, text="固定日期", value="fixed", variable=self.v_mode).grid(
                     row=2, column=0, sticky="w", **pad)
-                ttk.Radiobutton(self, text="不填", value="skip", variable=self.v_mode).grid(
+                RadioButton(body, text="不填", value="skip", variable=self.v_mode).grid(
                     row=3, column=0, sticky="w", **pad)
-                self.e_val = ttk.Entry(self, width=16)
+                self.e_val = Entry(body, width=180)
                 self.e_val.grid(row=2, column=1, sticky="w", **pad)
                 self.e_val.insert(0, str(rule.get("value") or dt.date.today().isoformat()))
-                ttk.Label(self, text="（YYYY-MM-DD，按当天 00:00 写入）").grid(
+                label(body, text="（YYYY-MM-DD，按当天 00:00 写入）").grid(
                     row=2, column=2, sticky="w", **pad)
             elif kind == "option":
                 opts = [o.get("name") for o in (field.get("options") or [])]
-                ttk.Radiobutton(self, text="选择选项", value="manual", variable=self.v_mode).grid(
+                RadioButton(body, text="选择选项", value="manual", variable=self.v_mode).grid(
                     row=1, column=0, sticky="w", **pad)
-                ttk.Radiobutton(self, text="不填", value="skip", variable=self.v_mode).grid(
+                RadioButton(body, text="不填", value="skip", variable=self.v_mode).grid(
                     row=2, column=0, sticky="w", **pad)
-                self.cb = ttk.Combobox(self, values=opts, width=30, state="readonly")
+                self.cb = ComboBox(body, values=opts, width=280, state="readonly")
                 self.cb.grid(row=1, column=1, columnspan=2, sticky="w", **pad)
                 self.cb.set(rule.get("value") if rule.get("value") in opts
                             else (opts[0] if opts else ""))
                 if not opts:
-                    ttk.Label(self, text="⚠ 该字段没解析到选项（可在表格里给字段加几个选项后重新解析）").grid(
+                    label(body, text="⚠ 该字段没解析到选项（可在表格里给字段加几个选项后重新解析）").grid(
                         row=3, column=0, columnspan=3, sticky="w", **pad)
             elif kind == "multi":
                 opts = [o.get("name") for o in (field.get("options") or [])]
-                ttk.Radiobutton(self, text="选择多个", value="manual", variable=self.v_mode).grid(
+                RadioButton(body, text="选择多个", value="manual", variable=self.v_mode).grid(
                     row=1, column=0, sticky="w", **pad)
-                ttk.Radiobutton(self, text="不填", value="skip", variable=self.v_mode).grid(
+                RadioButton(body, text="不填", value="skip", variable=self.v_mode).grid(
                     row=2, column=0, sticky="w", **pad)
-                self.lb = tk.Listbox(self, selectmode="extended", height=5, width=30)
+                self.lb = tk.Listbox(body, selectmode="extended", height=5, width=30, bg=CARD, fg=TEXT, font=(FONT, 11), relief="flat", highlightthickness=0, selectbackground=SOFT, selectforeground=PRIMARY)
                 for o in opts:
                     self.lb.insert("end", o)
                 self.lb.grid(row=1, column=1, columnspan=2, sticky="w", **pad)
@@ -4115,24 +5180,21 @@ if _TK_OK:
                     if o in (rule.get("value") or []):
                         self.lb.selection_set(i)
             else:                                   # text / number
-                ttk.Radiobutton(self, text="自定义值", value="manual", variable=self.v_mode).grid(
+                RadioButton(body, text="自定义值", value="manual", variable=self.v_mode).grid(
                     row=1, column=0, sticky="w", **pad)
-                ttk.Radiobutton(self, text="取自 FineOps 指标", value="source",
+                RadioButton(body, text="取自 FineOps 指标", value="source",
                                 variable=self.v_mode).grid(row=2, column=0, sticky="w", **pad)
-                ttk.Radiobutton(self, text="不填", value="skip", variable=self.v_mode).grid(
+                RadioButton(body, text="不填", value="skip", variable=self.v_mode).grid(
                     row=3, column=0, sticky="w", **pad)
-                self.e_val = ttk.Entry(self, width=26)
+                self.e_val = Entry(body, width=280)
                 self.e_val.grid(row=1, column=1, columnspan=2, sticky="w", **pad)
-                self.cb = ttk.Combobox(self, values=TASK_SOURCE_LABELS, width=26, state="readonly")
+                self.cb = ComboBox(body, values=TASK_SOURCE_LABELS, width=280, state="readonly")
                 self.cb.grid(row=2, column=1, columnspan=2, sticky="w", **pad)
                 self.cb.set(str(rule.get("value")) if rule.get("mode") == "source"
                             else TASK_SOURCE_LABELS[0])
                 if rule.get("mode") != "source":
-                    self.e_val.insert(0, str(rule.get("value") or ""))
-            ttk.Button(self, text="确定", command=self.ok).grid(row=9, column=1, sticky="e", **pad)
-            ttk.Button(self, text="取消", command=self.destroy).grid(row=9, column=2, sticky="w", **pad)
-            self.transient(master)
-            self.grab_set()
+                    value = rule.get("value")
+                    self.e_val.insert(0, "" if value is None else str(value))
 
         def ok(self):
             m = self.v_mode.get()
@@ -4147,19 +5209,19 @@ if _TK_OK:
                     try:
                         dt.datetime.strptime(v[:10], "%Y-%m-%d")
                     except Exception:
-                        messagebox.showinfo("飞书", "日期格式应为 YYYY-MM-DD")
+                        messagebox.showinfo("飞书", "日期格式应为 YYYY-MM-DD", parent=self)
                         return
                     self.result = {"mode": "fixed", "kind": "date", "value": v[:10]}
             elif k == "option":
                 v = (self.cb.get() or "").strip()
                 if not v:
-                    messagebox.showinfo("飞书", "请选择选项")
+                    messagebox.showinfo("飞书", "请选择选项", parent=self)
                     return
                 self.result = {"mode": "manual", "kind": "option", "value": v}
             elif k == "multi":
                 vals = [self.lb.get(i) for i in self.lb.curselection()]
                 if not vals:
-                    messagebox.showinfo("飞书", "请至少选一个选项")
+                    messagebox.showinfo("飞书", "请至少选一个选项", parent=self)
                     return
                 self.result = {"mode": "manual", "kind": "multi", "value": vals}
             else:
@@ -4168,737 +5230,64 @@ if _TK_OK:
                 else:
                     v = (self.e_val.get() or "").strip()
                     if not v:
-                        messagebox.showinfo("飞书", "请填值")
+                        messagebox.showinfo("飞书", "请填值", parent=self)
                         return
                     if k == "number":
                         try:
                             float(v)
                         except Exception:
-                            messagebox.showinfo("飞书", "数字字段请填数字")
+                            messagebox.showinfo("飞书", "数字字段请填数字", parent=self)
                             return
                     self.result = {"mode": "manual", "kind": k, "value": v}
             self.destroy()
 
 
 # ============================== 图形界面 ==============================
-def gui_main():
-    import tkinter as tk
-    from tkinter import ttk, filedialog, messagebox, scrolledtext
-
-    # 高 DPI（Windows 缩放 >100%）下声明 DPI 感知，避免系统拉伸导致模糊/尺寸失真
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-    cfg = load_config()
-
-    # ---------- 日期选择控件（tkinter 无内置日期选择器，自己画个月历） ----------
-    import calendar as _cal
-
-    def _date_popup(parent, on_pick, initial: dt.date):
-        top = tk.Toplevel(parent)
-        top.title("选择日期")
-        top.transient(parent.winfo_toplevel())
-        top.resizable(False, False)
-        top.attributes("-topmost", True)
-        cur = {"y": initial.year, "m": initial.month}
-        tf = ttk.Frame(top); tf.pack(fill="both", expand=True, padx=6, pady=6)
-        hdr = ttk.Frame(tf); hdr.pack(fill="x")
-        lbl = ttk.Label(hdr, width=16, anchor="center")
-        grid = ttk.Frame(tf); grid.pack()
-
-        def redraw():
-            lbl.config(text=f"{cur['y']} 年 {cur['m']} 月")
-            for c in grid.winfo_children():
-                c.destroy()
-            for i, d in enumerate("一二三四五六日"):
-                ttk.Label(grid, text=d, width=4, anchor="center").grid(row=0, column=i)
-            first_wd, ndays = _cal.monthrange(cur["y"], cur["m"])
-            r, c0 = 1, first_wd
-            for day in range(1, ndays + 1):
-                ttk.Button(grid, text=str(day), width=4,
-                           command=(lambda dd: (lambda: (_set(dd), top.destroy())))(
-                               day)).grid(row=r, column=c0, padx=1, pady=1)
-                c0 += 1
-                if c0 == 7:
-                    c0, r = 0, r + 1
-
-        def _set(day):
-            on_pick(dt.date(cur["y"], cur["m"], day))
-
-        def shift(n):
-            mm = cur["m"] + n
-            if mm == 0:
-                cur["m"], cur["y"] = 12, cur["y"] - 1
-            elif mm == 13:
-                cur["m"], cur["y"] = 1, cur["y"] + 1
-            else:
-                cur["m"] = mm
-            redraw()
-
-        ttk.Button(hdr, text="◀", width=3, command=lambda: shift(-1)).pack(side="left")
-        lbl.pack(side="left", expand=True, fill="x")
-        ttk.Button(hdr, text="▶", width=3, command=lambda: shift(1)).pack(side="right")
-        redraw()
-        top.update_idletasks()
-        try:
-            top.geometry(f"+{parent.winfo_rootx() + 40}+{parent.winfo_rooty() + 30}")
-        except Exception:
-            pass
-        return top
-
-    class DateEntry(ttk.Frame):
-        def __init__(self, master, width=12):
-            ttk.Frame.__init__(self, master)
-            self.var = tk.StringVar()
-            ttk.Entry(self, textvariable=self.var, width=width).pack(side="left")
-            ttk.Button(self, text="📅", width=3, command=self._pick).pack(side="left", padx=(2, 0))
-
-        def get(self):
-            return self.var.get().strip()
-
-        def set(self, v):
-            self.var.set(v)
-
-        def date(self):
-            try:
-                return dt.datetime.strptime(self.var.get().strip(), "%Y-%m-%d").date()
-            except Exception:
-                return None
-
-        def _pick(self):
-            init = self.date() or dt.date.today()
-            _date_popup(self, lambda d: self.var.set(f"{d:%Y-%m-%d}"), init)
-
-    class App(tk.Tk):
-        def __init__(self):
-            super().__init__()
-            self.title("FineOps 运维周报自动填报")
-            # 按屏幕尺寸自适应（高 DPI 缩放 / 小屏也不会超出屏幕）
-            self.update_idletasks()
-            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-            w = max(720, min(1150, sw - 60))
-            h = max(420, min(880, sh - 120))
-            self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
-            self.minsize(700, 400)
-            self._build()
-            self._load()
-            self.protocol("WM_DELETE_WINDOW", self._close)
-
-        # ---------- 控件 ----------
-        def _build(self):
-            pad = dict(padx=6, pady=4)
-
-            # ---------- 可滚动容器：内容再长也能滚，高缩放设备不丢控件 ----------
-            outer = ttk.Frame(self)
-            outer.pack(fill="both", expand=True)
-            self.canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0)
-            vsb = ttk.Scrollbar(outer, orient="vertical", command=self.canvas.yview)
-            self.canvas.configure(yscrollcommand=vsb.set)
-            vsb.pack(side="right", fill="y")
-            self.canvas.pack(side="left", fill="both", expand=True)
-            hsb = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
-            self.canvas.configure(xscrollcommand=hsb.set)
-            hsb.pack(side="bottom", fill="x")
-
-            root = ttk.Frame(self.canvas)
-            win_id = self.canvas.create_window((0, 0), window=root, anchor="nw")
-
-            def _sync_scrollregion(*_a):
-                self.canvas.configure(scrollregion=self.canvas.bbox("all"))
-
-            def _fit_width(ev):
-                # 内容比可视区窄时铺满；更宽时保留最小宽度以支持横向滚动
-                self.canvas.itemconfigure(win_id, width=max(ev.width, root.winfo_reqwidth()))
-                _sync_scrollregion()
-
-            root.bind("<Configure>", _sync_scrollregion)
-            self.canvas.bind("<Configure>", _fit_width)
-
-            def _wheel(ev):
-                w = self.winfo_containing(ev.x_root, ev.y_root)
-                if isinstance(w, tk.Text):      # 指针在日志框上时让它自己滚
-                    return
-                self.canvas.yview_scroll(-3 if ev.delta > 0 else 3, "units")
-                return "break"
-            self.bind_all("<MouseWheel>", _wheel)
-
-            lf1 = ttk.LabelFrame(root, text="① FineOps 服务器账号"); lf1.pack(fill="x", **pad)
-            self.e_host = ttk.Entry(lf1, width=22)
-            self.e_user = ttk.Entry(lf1, width=11)
-            self.e_pwd = ttk.Entry(lf1, width=11, show="*")
-            self.v_show = tk.BooleanVar(value=False)
-            ttk.Label(lf1, text="服务器地址").grid(row=0, column=0, sticky="e", **pad)
-            self.e_host.grid(row=0, column=1, sticky="w", **pad)
-            ttk.Label(lf1, text="账号").grid(row=0, column=2, sticky="e", **pad)
-            self.e_user.grid(row=0, column=3, sticky="w", **pad)
-            ttk.Label(lf1, text="密码").grid(row=0, column=4, sticky="e", **pad)
-            self.e_pwd.grid(row=0, column=5, sticky="w", **pad)
-            ttk.Checkbutton(lf1, text="显示", variable=self.v_show,
-                            command=lambda: self.e_pwd.config(
-                                show="" if self.v_show.get() else "*")).grid(row=0, column=6, **pad)
-            ttk.Button(lf1, text="测试连接", command=self.test_conn).grid(row=0, column=7, **pad)
-
-            lf2 = ttk.LabelFrame(root, text="② 周报填写"); lf2.pack(fill="x", **pad)
-            self.e_src = ttk.Entry(lf2)
-            ttk.Label(lf2, text="模板/源文件").grid(row=0, column=0, sticky="e", **pad)
-            self.e_src.grid(row=0, column=1, columnspan=4, sticky="we", **pad)
-            ttk.Button(lf2, text="浏览…", command=self.pick_src).grid(row=0, column=5, **pad)
-            ttk.Label(lf2, text="统计开始").grid(row=1, column=0, sticky="e", **pad)
-            self.d_start = DateEntry(lf2); self.d_start.grid(row=1, column=1, sticky="w", **pad)
-            ttk.Label(lf2, text="结束").grid(row=1, column=2, sticky="e", **pad)
-            self.d_end = DateEntry(lf2); self.d_end.grid(row=1, column=3, sticky="w", **pad)
-            ttk.Button(lf2, text="按文件名识别", command=self.auto_period).grid(row=1, column=4, **pad)
-            self.d_start.var.trace_add("write", lambda *a: self.refresh_out())
-            self.d_end.var.trace_add("write", lambda *a: self.refresh_out())
-            ttk.Label(lf2, text="输出文件").grid(row=2, column=0, sticky="e", **pad)
-            self.e_out = ttk.Entry(lf2)
-            self.e_out.grid(row=2, column=1, columnspan=4, sticky="we", **pad)
-            ttk.Button(lf2, text="浏览…", command=self.pick_out).grid(row=2, column=5, **pad)
-            self.v_saved_thr = tk.BooleanVar(value=False)
-            ttk.Checkbutton(lf2, text="沿用上次保存的阈值（不勾=用文件里的）",
-                            variable=self.v_saved_thr).grid(row=3, column=1, columnspan=3, sticky="w", **pad)
-            self.v_dry = tk.BooleanVar(value=False)
-            ttk.Checkbutton(lf2, text="试运行（不写文件）", variable=self.v_dry).grid(
-                row=3, column=4, sticky="w", **pad)
-            ttk.Button(lf2, text="开始填写周报", command=self.run_fill).grid(row=4, column=1, **pad)
-
-            lf3 = ttk.LabelFrame(root, text="③ 每日自动采集（调度压力 24h 峰值）"); lf3.pack(fill="x", **pad)
-            self.v_auto = tk.BooleanVar(value=False)
-            ttk.Checkbutton(lf3, text="开机自启动（登录/每天定时都会触发）",
-                            variable=self.v_auto).grid(row=0, column=0, columnspan=2, sticky="w", **pad)
-            ttk.Label(lf3, text="早晨时间窗").grid(row=1, column=0, sticky="e", **pad)
-            self.e_m0 = ttk.Entry(lf3, width=8); self.e_m0.grid(row=1, column=1, sticky="w", **pad)
-            ttk.Label(lf3, text="~").grid(row=1, column=2)
-            self.e_m1 = ttk.Entry(lf3, width=8); self.e_m1.grid(row=1, column=3, sticky="w", **pad)
-            ttk.Label(lf3, text="开机/唤醒后延迟(分钟)").grid(row=2, column=0, sticky="e", **pad)
-            self.e_delay = ttk.Entry(lf3, width=8); self.e_delay.grid(row=2, column=1, sticky="w", **pad)
-            ttk.Label(lf3, text="（自动采集只记调度压力；填写周报用上方「开始填写周报」手动做）").grid(
-                row=2, column=2, columnspan=3, sticky="w", **pad)
-            ttk.Button(lf3, text="保存并启用自启动", command=self.enable_auto).grid(row=3, column=1, **pad)
-            ttk.Button(lf3, text="取消自启动", command=self.disable_auto).grid(row=3, column=2, **pad)
-            ttk.Button(lf3, text="立即采集一次", command=self.run_collect).grid(row=3, column=3, **pad)
-            ttk.Button(lf3, text="创建桌面快捷方式", command=self.make_shortcut).grid(row=3, column=4, **pad)
-            ttk.Label(lf3, text="已启用:" ).grid(row=0, column=3, sticky="e", **pad)
-            self.lbl_auto = ttk.Label(lf3, text="-"); self.lbl_auto.grid(row=0, column=4, sticky="w", **pad)
-
-            lf4 = ttk.LabelFrame(root, text="④ aTrust 与环境检查"); lf4.pack(fill="x", **pad)
-            ttk.Label(lf4, text="aTrust 程序").grid(row=0, column=0, sticky="e", **pad)
-            self.e_atrust = ttk.Entry(lf4)
-            self.e_atrust.grid(row=0, column=1, columnspan=2, sticky="we", **pad)
-            ttk.Button(lf4, text="自动查找", command=self.detect_atrust).grid(row=0, column=3, **pad)
-            ttk.Button(lf4, text="浏览…", command=self.pick_atrust).grid(row=0, column=4, **pad)
-            ttk.Label(lf4, text="等待秒数").grid(row=1, column=0, sticky="e", **pad)
-            self.e_wait = ttk.Entry(lf4, width=8); self.e_wait.grid(row=1, column=1, sticky="w", **pad)
-            ttk.Button(lf4, text="环境检查（网络 + 飞书登录态）",
-                       command=self.run_env_check).grid(row=1, column=2, columnspan=3, sticky="w", **pad)
-            ttk.Label(lf4, text=("自动查找顺序：桌面 aTrust 快捷方式 → 注册表已安装程序 → 常见安装目录；"
-                                 "找到后自动记住。环境检查在每天自启动时会先自动跑一次")).grid(
-                row=2, column=0, columnspan=5, sticky="w", **pad)
-
-            # 并发承载上限（放在日志前面，避免被日志挤到窗口外看不见）
-            lf6 = ttk.LabelFrame(root, text="⑤ 并发承载上限（算「并发用户峰值占比」的分母）")
-            lf6.pack(fill="x", **pad)
-            self.e_cl_bi = ttk.Entry(lf6, width=8)
-            self.e_cl_fr = ttk.Entry(lf6, width=8)
-            ttk.Label(lf6, text="FineBI").grid(row=0, column=0, sticky="e", **pad)
-            self.e_cl_bi.grid(row=0, column=1, sticky="w", **pad)
-            ttk.Label(lf6, text="FineReport").grid(row=0, column=2, sticky="e", **pad)
-            self.e_cl_fr.grid(row=0, column=3, sticky="w", **pad)
-            ttk.Label(lf6, text="（改完会自动保存到 config.json）").grid(row=0, column=4, sticky="w", **pad)
-
-            lf7 = ttk.LabelFrame(root, text="⑥ 飞书填报任务（巡检自动登记）"); lf7.pack(fill="x", **pad)
-            self.v_fs = tk.BooleanVar(value=False)
-            ttk.Checkbutton(lf7, text="启用（每天采集后自动执行「已启用」的任务）",
-                            variable=self.v_fs).grid(row=0, column=0, columnspan=3, sticky="w", **pad)
-            self.v_fs_dry = tk.BooleanVar(value=False)
-            ttk.Checkbutton(lf7, text="仅彩排（不写入）", variable=self.v_fs_dry).grid(
-                row=0, column=3, columnspan=2, sticky="w", **pad)
-            tv_wrap = ttk.Frame(lf7)
-            tv_wrap.grid(row=1, column=0, columnspan=7, sticky="we", **pad)
-            self.tv_tasks = ttk.Treeview(tv_wrap, columns=("name", "table", "recs", "on"),
-                                         show="headings", height=5)
-            for c, txt, w in (("name", "任务名", 220), ("table", "飞书表(table_id)", 165),
-                              ("recs", "记录数", 60), ("on", "启用", 50)):
-                self.tv_tasks.heading(c, text=txt)
-                self.tv_tasks.column(c, width=w, anchor="w",
-                                     stretch=(c in ("name", "table")))
-            tv_vsb = ttk.Scrollbar(tv_wrap, orient="vertical", command=self.tv_tasks.yview)
-            self.tv_tasks.configure(yscrollcommand=tv_vsb.set)
-            tv_vsb.pack(side="right", fill="y")
-            self.tv_tasks.pack(side="left", fill="both", expand=True)
-            self.tv_tasks.bind("<MouseWheel>", self._wheel_tasks)
-            # 按钮分两行排，避免最后一列被窗口右边缘截断
-            for i, (txt, fn) in enumerate((("添加任务", self.add_task), ("编辑", self.edit_task),
-                                           ("删除", self.del_task),
-                                           ("启用/停用", self.toggle_task))):
-                ttk.Button(lf7, text=txt, command=fn).grid(row=2, column=i, sticky="w", **pad)
-            for i, (txt, fn) in enumerate((("执行选中", self.run_task_sel),
-                                           ("执行全部已启用任务", self.run_feishu_now),
-                                           ("撤销今天登记", self.undo_feishu_now))):
-                ttk.Button(lf7, text=txt, command=fn).grid(row=3, column=i, sticky="w", **pad)
-            ttk.Label(lf7, text=("任务 = 一张飞书表 + 若干条记录模板；每条模板按字段配取值："
-                                 "日期（今天/固定日期/不填）、选项（从表里解析出的选项）、"
-                                 "文本·数字（自定义或取自 FineOps 指标）。\n"
-                                 "同一天不会写重；若你手工删过表里的行，执行时会问你是否作废台账重写。"
-                                 "首次加任务请先点「测试」确认浏览器已登录")).grid(
-                row=4, column=0, columnspan=7, sticky="w", **pad)
-
-            lf5 = ttk.LabelFrame(root, text="日志"); lf5.pack(fill="x", **pad)
-            self.txt = scrolledtext.ScrolledText(lf5, height=11)
-            self.txt.pack(fill="both", expand=True, **pad)
-            log._widget = self.txt
-
-            # 长说明文字自动换行：tk 的 Label 默认不换行，一整段说明会把内容区撑得比窗口还宽
-            # → 右侧的列/按钮被裁掉（实测 ⑥ 区那条说明单独就占 1375px）
-            self._wrap_long_labels(root)
-
-        # ---------- 配置读写 ----------
-        def _load(self):
-            self.e_host.insert(0, cfg.get("host", ""))
-            self.e_user.insert(0, cfg.get("username", ""))
-            self.e_pwd.insert(0, cfg.get("password", ""))
-            self.e_atrust.insert(0, cfg.get("atrust_exe", ""))
-            self.e_wait.insert(0, str(cfg.get("atrust_wait", 20)))
-            self.e_m0.insert(0, cfg.get("morning_start", "07:00"))
-            self.e_m1.insert(0, cfg.get("morning_end", "10:00"))
-            self.e_delay.insert(0, str(cfg.get("boot_delay_min", 10)))
-            self.e_cl_bi.insert(0, str(cfg.get("conc_limit_bi", 300)))
-            self.e_cl_fr.insert(0, str(cfg.get("conc_limit_fr", 200)))
-            self.v_auto.set(bool(cfg.get("autostart_enabled")))
-            self.v_fs.set(bool(cfg.get("feishu_enable")))
-            self.v_fs_dry.set(bool(cfg.get("feishu_dry_run")))
-            self.tasks = load_tasks(cfg)
-            self.refresh_tasks()
-            # 默认统计周期：6 天前 ~ 今天
-            self.d_start.set(f"{dt.date.today() - dt.timedelta(days=6):%Y-%m-%d}")
-            self.d_end.set(f"{dt.date.today():%Y-%m-%d}")
-            try:
-                self.lbl_auto.config(text="已启用" if autostart_enabled() else "未启用")
-            except Exception:
-                self.lbl_auto.config(text="未知")
-
-        def _collect_cfg(self):
-            cfg.update({
-                "host": self.e_host.get().strip(),
-                "username": self.e_user.get().strip(),
-                "password": self.e_pwd.get(),
-                "atrust_exe": self.e_atrust.get().strip(),
-                "atrust_wait": int(self.e_wait.get() or 20),
-                "morning_start": self.e_m0.get().strip() or "07:00",
-                "morning_end": self.e_m1.get().strip() or "10:00",
-                "boot_delay_min": int(self.e_delay.get() or 0),
-                "autostart_enabled": bool(self.v_auto.get()),
-                "conc_limit_bi": int(self.e_cl_bi.get() or 300),
-                "conc_limit_fr": int(self.e_cl_fr.get() or 200),
-                "feishu_enable": bool(self.v_fs.get()),
-                "feishu_dry_run": bool(self.v_fs_dry.get()),
-                "feishu_tasks": self.tasks,
-                "feishu_web": dict(cfg.get("feishu_web") or {"port": FEISHU_WEB_PORT}),
-            })
-            save_config(cfg)
-            return cfg
-
-        # ---------- 动作 ----------
-        def pick_src(self):
-            p = filedialog.askopenfilename(title="选择模板/源周报", initialdir=_desktop(),
-                                           filetypes=[("Excel", "*.xlsx")])
-            if p:
-                self.e_src.delete(0, "end"); self.e_src.insert(0, p)
-                self.refresh_out()
-
-        def pick_out(self):
-            p = filedialog.asksaveasfilename(title="输出文件", defaultextension=".xlsx",
-                                             initialfile=os.path.basename(self.e_out.get() or "周报.xlsx"))
-            if p:
-                self.e_out.delete(0, "end"); self.e_out.insert(0, p)
-
-        def pick_atrust(self):
-            p = filedialog.askopenfilename(title="选择 aTrust 程序或快捷方式")
-            if p:
-                self.e_atrust.delete(0, "end"); self.e_atrust.insert(0, p)
-
-        def refresh_out(self):
-            """按当前统计周期刷新输出文件名（模板命名规则）"""
-            s, e = self.d_start.date(), self.d_end.date()
-            if s and e and self.e_src.get().strip():
-                self.e_out.delete(0, "end")
-                self.e_out.insert(0, suggest_output(self.e_src.get().strip(),
-                                                    dt.datetime.combine(s, dt.time()),
-                                                    dt.datetime.combine(e, dt.time(23, 59, 59))))
-
-        def auto_period(self):
-            """按源文件名识别统计周期"""
-            try:
-                s, e = parse_week(self.e_src.get(), None, None)
-            except ValueError as ex:
-                messagebox.showwarning("提示", str(ex)); return
-            self.d_start.set(f"{s:%Y-%m-%d}")
-            self.d_end.set(f"{e:%Y-%m-%d}")
-            self.e_out.delete(0, "end")
-            self.e_out.insert(0, suggest_output(self.e_src.get(), s, e))
-
-        def _bg(self, fn):
-            def worker():
-                try:
-                    fn()
-                except Exception:
-                    err = traceback.format_exc(limit=4)
-                    log("[出错] " + err)
-                    messagebox.showerror("出错", err)
-                finally:
-                    pass
-            import threading
-            threading.Thread(target=worker, daemon=True).start()
-
-        def test_conn(self):
-            cfg = self._collect_cfg()
-            def go():
-                FineOps(cfg).login()
-                log("✅ 连接成功")
-                messagebox.showinfo("连接", "登录成功")
-            self._bg(go)
-
-        def run_fill(self):
-            cfg = self._collect_cfg()
-            src, out = self.e_src.get().strip(), self.e_out.get().strip()
-            if not src or not os.path.isfile(src):
-                messagebox.showwarning("提示", "请先选择模板/源文件"); return
-            s_d, e_d = self.d_start.date(), self.d_end.date()
-            if not s_d or not e_d:
-                messagebox.showwarning("提示", "请选择统计开始/结束日期"); return
-            if s_d > e_d:
-                messagebox.showwarning("提示", "统计开始日期不能晚于结束日期"); return
-            s = dt.datetime.combine(s_d, dt.time())
-            e = dt.datetime.combine(e_d, dt.time(23, 59, 59))
-            if not out:
-                out = suggest_output(src, s, e)
-            self._bg(lambda: do_fill(cfg, src, out, s, e,
-                                     use_saved_thr=self.v_saved_thr.get(),
-                                     dry=self.v_dry.get()))
-
-        def run_collect(self):
-            cfg = self._collect_cfg()
-            self._bg(lambda: collect_daily(FineOps(cfg).login(), cfg))
-
-        # ---------- aTrust / 环境检查 ----------
-        def detect_atrust(self):
-            def work():
-                path, how = find_atrust(load_config(), save=True)
-                if path:
-                    self.after(0, lambda: (self.e_atrust.delete(0, "end"),
-                                           self.e_atrust.insert(0, path)))
-                    log(f"[aTrust] 已找到（{how}）：{path}")
-                    messagebox.showinfo("aTrust", f"已找到（{how}）：\n{path}")
-                else:
-                    log(f"[aTrust] 未找到：{how}")
-                    messagebox.showwarning("aTrust", f"没找到 aTrust：{how}")
-            self._bg(work)
-
-        def run_env_check(self):
-            cfg = self._collect_cfg()
-            def work():
-                log("========== 环境检查 ==========")
-                res = env_check(cfg, allow_atrust=True, popup_if_logged_out=True)
-                net = res.get("network") or {}
-                fs = res.get("feishu") or {}
-                lines = [f"网络：{'✅' if net.get('ok') else '❌'} {net.get('msg')}",
-                         f"飞书：{'✅' if fs.get('ok') else '⚠'} {fs.get('msg')}"]
-                messagebox.showinfo("环境检查", "\n".join(lines))
-            self._bg(work)
-
-        # ---------- 任务管理 ----------
-        def _wrap_long_labels(self, w, limit=800, minlen=44):
-            """给长说明 Label 加自动换行（不然一整段文字会把内容区撑超出窗口宽度）"""
-            try:
-                for c in w.winfo_children():
-                    try:
-                        if c.winfo_class() in ("TLabel", "TCheckbutton"):
-                            t = str(c.cget("text") or "")
-                            if len(t) >= minlen:
-                                c.configure(wraplength=limit, justify="left")
-                    except Exception:
-                        pass
-                    self._wrap_long_labels(c, limit, minlen)
-            except Exception:
-                pass
-
-        def _wheel_tasks(self, ev):
-            self.tv_tasks.yview_scroll(-2 if getattr(ev, "delta", 0) > 0 else 2, "units")
-            return "break"
-
-        def refresh_tasks(self):
-            try:
-                self.tv_tasks.delete(*self.tv_tasks.get_children())
-            except Exception:
-                pass
-            for i, t in enumerate(self.tasks):
-                tid = _task_table_meta(t.get("base_url"))[1] or "-"
-                self.tv_tasks.insert("", "end", iid=str(i),
-                                     values=(t.get("name") or "(未命名)", tid,
-                                             len(t.get("records") or []),
-                                             "是" if t.get("enabled") else "否"))
-            # 高度按任务数自适应：≤10 个全部显示，更多则出现滚动条
-            try:
-                self.tv_tasks.configure(height=max(3, min(len(self.tasks), 10)))
-            except Exception:
-                pass
-
-        def _sel_task_idx(self):
-            sel = self.tv_tasks.selection()
-            if not sel:
-                messagebox.showinfo("任务", "请先在列表里选中一个任务")
-                return None
-            return int(sel[0])
-
-        def _save_tasks(self):
-            cfg = self._collect_cfg()
-            cfg["feishu_tasks"] = self.tasks
-            save_config(cfg)
-
-        def add_task(self):
-            dlg = TaskEditor(self, None)
-            self.wait_window(dlg)
-            if dlg.result:
-                self.tasks.append(dlg.result)
-                self._save_tasks()
-                self.refresh_tasks()
-
-        def edit_task(self):
-            i = self._sel_task_idx()
-            if i is None:
-                return
-            dlg = TaskEditor(self, self.tasks[i])
-            self.wait_window(dlg)
-            if dlg.result:
-                self.tasks[i] = dlg.result
-                self._save_tasks()
-                self.refresh_tasks()
-
-        def del_task(self):
-            i = self._sel_task_idx()
-            if i is None:
-                return
-            if messagebox.askyesno("删除任务", f"删除任务「{self.tasks[i].get('name')}」？"):
-                self.tasks.pop(i)
-                self._save_tasks()
-                self.refresh_tasks()
-
-        def toggle_task(self):
-            i = self._sel_task_idx()
-            if i is None:
-                return
-            self.tasks[i]["enabled"] = not self.tasks[i].get("enabled")
-            self._save_tasks()
-            self.refresh_tasks()
-
-        def run_task_sel(self):
-            i = self._sel_task_idx()
-            if i is None:
-                return
-            t = self.tasks[i]
-            self._run_feishu_tasks([t["id"]], t.get("name") or "")
-
-        def run_feishu_now(self):
-            self._run_feishu_tasks(None, "全部已启用任务")
-
-        def _run_feishu_tasks(self, only_ids, name=""):
-            cfg = self._collect_cfg()
-            today = dt.date.today()
-            key = today.isoformat()
-            if cfg.get("feishu_dry_run"):
-                if not messagebox.askyesno(
-                        "仅彩排", "当前勾选了「仅彩排（不写入）」，本次不会真正写入表格。\n\n"
-                                "是否取消勾选，改成真正登记？"):
-                    self._bg(lambda: self._do_feishu(cfg, today, only_ids, True))
-                    return
-                self.v_fs_dry.set(False)
-                cfg["feishu_dry_run"] = False
-                save_config(cfg)
-            ids = (only_ids if only_ids is not None
-                   else [t["id"] for t in self.tasks if t.get("enabled")])
-            if not ids:
-                messagebox.showinfo("飞书", "没有「已启用」的任务（可用「启用/停用」切换）")
-                return
-            done, _ids0 = ledger_read_day(load_feishu_ledger(), key)
-            already = {k: sorted(v) for k, v in (done or {}).items() if k in ids and v}
-            lines = [f"将执行：{name}（{today}）"]
-            if already:
-                lines.append("")
-                lines.append("⚠ 本地台账显示以下任务今天已登记过：")
-                for k, v in already.items():
-                    nm = next((t.get("name") for t in self.tasks if t.get("id") == k), k)
-                    lines.append(f"   {nm}：{'、'.join(v)}")
-                lines.append("若你已在表格里手工删过这些行，选「是」= 作废台账并重新登记")
-            lines.append("")
-            lines.append("作废台账并重新登记？" if already else "确认执行？")
-            if not messagebox.askyesno("飞书填报", "\n".join(lines)):
-                log("[飞书] 已取消")
-                return
-            if already:
-                clear_ledger_day(today)
-                log(f"[飞书] 已作废 {key} 的台账记录，按新登记处理")
-            self._bg(lambda: self._do_feishu(cfg, today, only_ids, False))
-
-        def _do_feishu(self, cfg, today, only_ids, dry):
-            log(f"[飞书] 执行填报任务 {today}（写入={not dry}）")
-            try:
-                n = push_inspection_web(cfg, today, None, dry=dry, only_ids=only_ids)
-            except Exception as ex:
-                log(f"[飞书] ❌ 执行失败：{ex}")
-                messagebox.showerror("飞书", f"执行失败：\n{ex}")
-                return
-            if dry:
-                log("[飞书] 彩排结束，未写入任何数据")
-                messagebox.showinfo("飞书", "彩排完成：**没有写入任何数据**。\n\n"
-                                            "要真正写入请取消勾选「仅彩排」后再点一次。")
-            else:
-                log(f"[飞书] ✅ 完成，共写入 {n} 条")
-                messagebox.showinfo("飞书", f"完成，共写入 {n} 条。\n\n表格页面已自动刷新。")
-
-        def undo_feishu_now(self):
-            cfg = self._collect_cfg()
-            today = dt.date.today()
-            if not messagebox.askyesno(
-                    "撤销今天登记",
-                    f"将删除本地台账里记录的 {today} 已登记行。\n\n"
-                    f"（只删工具自己写入的行；手工加的行不受影响）\n\n继续？"):
-                return
-
-            def go():
-                log(f"[飞书] 撤销 {today} 的登记")
-                try:
-                    n = undo_inspection_web(cfg, today, dry=False)
-                    log(f"  已删除 {n} 条")
-                    messagebox.showinfo("飞书", f"已撤销，删除 {n} 条。")
-                except Exception as ex:
-                    log(f"[飞书] ❌ 撤销失败：{ex}")
-                    messagebox.showerror("飞书", f"撤销失败：\n{ex}")
-            self._bg(go)
-
-        def test_feishu(self):
-            cfg = self._collect_cfg()
-            tasks = self.tasks
-            if not tasks:
-                messagebox.showinfo("飞书", "请先「添加任务」")
-                return
-
-            def go():
-                url = tasks[0]["base_url"]
-                app, tid, vid = _task_table_meta(url)
-                fe = FeishuWeb(cfg.get("feishu_web") or {})
-                log(f"[飞书] 打开/复用专属浏览器（配置目录 {FEISHU_WEB_PROFILE}）…")
-                log(f"  浏览器: {fe.ensure_browser(url)}（调试端口 {fe.port}）")
-                fe.connect(url)
-                fe.wait_params()
-                log(f"  会话就绪: ticket✓ member_id={fe.member_id} 已知表 {list(fe.revs.keys())}")
-                t = dict(tasks[0], table_id=tid, view_id=tasks[0].get("view_id") or vid)
-                if not fe.goto_table(t):
-                    raise RuntimeError("未能切换到任务指定的表格页（检查链接/登录态）")
-                schema = fe.discover_schema()
-                fl = schema.get("fields") or {}
-                log(f"  字段 {len(fl)} 个: " + "、".join(
-                    f"{n}({field_type_name(v.get('type'))})" for n, v in list(fl.items())[:12]))
-                messagebox.showinfo("飞书", f"会话与字段识别成功 ✓\n"
-                                            f"member_id={fe.member_id}\n字段 {len(fl)} 个")
-            self._bg(go)
-
-        def make_shortcut(self):
-            def work():
-                ok, info = create_desktop_shortcut()
-                (messagebox.showinfo if ok else messagebox.showerror)(
-                    "桌面快捷方式",
-                    f"已创建: {info}" if ok else f"创建失败：\n{info}")
-            self._bg(work)
-
-        def enable_auto(self):
-            cfg = self._collect_cfg()
-            if not cfg.get("autostart_enabled"):
-                messagebox.showinfo("提示", "请先勾选「开机自启动」"); return
-            self._bg(lambda: self._do_enable(cfg))
-
-        def _do_enable(self, cfg):
-            ok, msg, mode = enable_autostart(cfg)
-            if not ok:
-                wants = messagebox.askyesno(
-                    "自启动",
-                    "普通权限注册失败：\n" + (msg or "未知错误") +
-                    "\n\n是否弹出 UAC 用管理员权限重试？\n（仍失败会退化为「登录启动项」，仅登录时触发）")
-                if wants:
-                    ok, msg, mode = enable_autostart(cfg, allow_elevate=True, allow_runkey=True)
-            self.lbl_auto.config(text={"task": "已启用", "task-elevated": "已启用(管理员注册)",
-                                       "runkey": "已启用(仅登录)"}.get(mode, "失败" if not ok else "已启用"))
-            (messagebox.showinfo if ok else messagebox.showerror)("自启动", msg or ("成功" if ok else "失败"))
-            if ok:
-                cfg["autostart_mode"] = mode; save_config(cfg)
-
-        def disable_auto(self):
-            self._bg(lambda: self._do_disable())
-
-        def _do_disable(self):
-            ok, msg = disable_autostart()
-            if not ok:
-                wants = messagebox.askyesno(
-                    "自启动",
-                    "普通权限删除失败：\n" + (msg or "未知错误") +
-                    "\n\n该计划任务可能是用管理员权限注册的，需要同样提权才能删除。\n"
-                    "是否弹出 UAC 用管理员权限删除？")
-                if wants:
-                    ok, msg = disable_autostart(allow_elevate=True)
-            if ok:
-                cfg = load_config()
-                cfg["autostart_enabled"] = False
-                cfg.pop("autostart_mode", None)
-                save_config(cfg)
-                self.v_auto.set(False)
-                self.lbl_auto.config(text="未启用")
-                messagebox.showinfo("自启动", "已取消自启动" + ("；" + msg if msg else ""))
-            else:
-                self.lbl_auto.config(text="已启用")
-                messagebox.showerror("自启动", msg or "删除失败")
-
-        def _close(self):
-            try:
-                self._collect_cfg()
-            except Exception:
-                pass
-            self.destroy()
-
-    App().mainloop()
+def gui_main(demo=False):
+    from fineops_gui import launch
+    launch(sys.modules[__name__], demo=demo)
 
 
 # ============================== 入口 ==============================
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     argv = sys.argv[1:]
-    if not argv or "--gui" in argv:
+    if "--version" in argv:
+        print("FineOps " + VERSION)
+        return
+    if not argv or "--gui" in argv or "--demo" in argv:
         if load_workbook is None:
-            raise SystemExit("缺少 openpyxl")
-        gui_main()
+            raise RuntimeError("缺少 openpyxl")
+        gui_main(demo="--demo" in argv)
+        return
+    if "--schedule-daemon" in argv:
+        _run_schedule_daemon()
+        return
+    if "--scheduled" in argv:
+        do_scheduled_run()
         return
     if "--autostart" in argv:
         do_autostart_run()
         return
-    cli_main(argv)
+    with FileLock("task"):
+        cli_main(argv)
 
 
 if __name__ == "__main__":
-    _pause = (getattr(sys, "frozen", False) and len(sys.argv) == 1
-              and sys.stdin is not None and sys.stdout is not None)
     try:
         main()
-    except SystemExit as ex:
-        if isinstance(ex.code, str):
-            print("\n[错误] " + ex.code)
-    except Exception:
-        print("\n[发生异常]")
-        traceback.print_exc()
-    finally:
-        if _pause:
+    except KeyboardInterrupt:
+        log("任务被中断")
+        sys.exit(130)
+    except SystemExit:
+        raise
+    except Exception as ex:
+        log("[发生异常] " + traceback.format_exc())
+        if getattr(sys, "frozen", False) and not any(a in sys.argv for a in ("--autostart", "--scheduled", "--no-gui")):
             try:
-                input("\n按回车键退出 ...")
+                messagebox.showerror("FineOps 启动/运行失败", redact(ex) + "\n日志：" + LOG_FILE)
             except Exception:
                 pass
+        sys.exit(1)
