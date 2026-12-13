@@ -4,9 +4,11 @@
 
 采用与 aTrust 登录助手一致的 CustomTkinter 视觉组件，支持图形界面、APScheduler 后台精确定时与 Cron、静默统计和命令行运行，并保留旧 `--autostart` 入口。Windows 发布包免装 Python。
 
-## 下载后的使用入口
+## 下载与安装
 
-安装版：`release/FineOps-2.0.0-Setup-x64.exe`。安装向导与主程序共用 FineOps 图表标识、固定侧栏、浅色卡片和青绿色主操作。双击后按中文向导选择目录、开始菜单与桌面快捷方式；默认仅供当前用户安装，无需管理员权限。安装后从开始菜单启动，也可通过 Windows「已安装的应用」卸载。免安装版继续保留在 `release/FineOps-2.0.0/` 和同名 ZIP。
+从 [v2.0.0 正式版](https://github.com/Smile-Arc/FineOps-weekly-report/releases/tag/v2.0.0) 的 Assets 下载 Windows x64 安装包或免安装 ZIP。需要仓库访问权限。下载同名 `.sha256`，在 PowerShell 中运行 `Get-FileHash .\FineOps-2.0.0-Setup-x64.exe -Algorithm SHA256` 比对摘要。校验 ZIP 时替换文件名。GitHub 自动生成的 Source code 压缩包仅供源码开发。
+
+运行 `FineOps-2.0.0-Setup-x64.exe` 安装。安装向导与主程序共用 FineOps 图表标识、固定侧栏、浅色卡片和青绿色主操作。双击后按中文向导选择目录、开始菜单与桌面快捷方式；默认仅供当前用户安装，无需管理员权限。安装后从开始菜单启动，也可通过 Windows「已安装的应用」卸载。免安装版请完整解压 `FineOps-2.0.0.zip` 后运行。
 
 | 文件 | 用途 |
 |---|---|
