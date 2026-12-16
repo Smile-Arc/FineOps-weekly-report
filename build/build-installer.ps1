@@ -15,7 +15,7 @@ try {
     if (!$CompilerPath -or !(Test-Path -LiteralPath $CompilerPath)) {
         throw 'Install Inno Setup 7, or pass -CompilerPath with the full ISCC.exe path.'
     }
-    $payload = Join-Path $projectRoot 'release\FineOps-2.0.0'
+    $payload = Join-Path $projectRoot 'release\FineOps-2.1.0'
     $manifest = Get-Content -LiteralPath (Join-Path $payload 'build-manifest.json') -Raw | ConvertFrom-Json
     foreach ($exe in $manifest.exe_sha256.PSObject.Properties) {
         $actualHash = (Get-FileHash -LiteralPath (Join-Path $payload $exe.Name) -Algorithm SHA256).Hash
@@ -33,7 +33,7 @@ try {
     if ($compilerExit) { throw 'Installer compilation failed' }
     $compilerVersion = [regex]::Match(($compilerOutput -join "`n"), 'Compiler engine version:\s+Inno Setup\s+([0-9.]+)').Groups[1].Value
     if (!$compilerVersion) { throw 'Compiler did not report its engine version' }
-    $installer = Join-Path $projectRoot 'release\FineOps-2.0.0-Setup-x64.exe'
+    $installer = Join-Path $projectRoot 'release\FineOps-2.1.0-Setup-x64.exe'
     $digest = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
     "$digest  $(Split-Path -Leaf $installer)" | Set-Content -LiteralPath "$installer.sha256" -Encoding utf8
     $installerInputs = @(
@@ -48,14 +48,14 @@ try {
         $installerSources[[IO.Path]::GetRelativePath($projectRoot, $inputFile)] = (Get-FileHash -LiteralPath $inputFile -Algorithm SHA256).Hash.ToLowerInvariant()
     }
     $installerManifest = [ordered]@{
-        version = '2.0.0'
-        interface_revision = 'FineOps 2.0.0 periodic peak statistics and timestamp coverage'
+        version = '2.1.0'
+        interface_revision = 'FineOps 2.1.0 read-only metric queries and results review'
         setup_sha256 = $digest
         compiler_version = $compilerVersion
         installer_sources_sha256 = $installerSources
         payload_checksums_sha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'SHA256SUMS.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-    $installerManifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $projectRoot 'release\FineOps-2.0.0-Setup-x64.build.json') -Encoding utf8
+    $installerManifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $projectRoot 'release\FineOps-2.1.0-Setup-x64.build.json') -Encoding utf8
     Get-Item -LiteralPath $installer | Select-Object FullName, Length
     Write-Output "SHA256: $digest"
 } finally { Pop-Location }

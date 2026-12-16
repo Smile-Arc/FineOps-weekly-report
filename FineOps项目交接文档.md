@@ -1,20 +1,21 @@
 # FineOps 运维自动化项目 · 交接文档
 
-## 2026-12-13 · 周报助手 v2.0.0 正式版
+## 周报助手 v2.1.0 正式版
 
-日常操作请看[用户操作说明](docs/用户操作说明.md)，版本下载见 [GitHub Releases](https://github.com/Smile-Arc/FineOps-weekly-report/releases/tag/v2.0.0)。下方 2026 年 9 月的记录用于追溯早期业务口径和接口背景。旧安装路径、操作步骤、配置存储和测试结果仅适用于当时的版本。
+日常操作请看[用户操作说明](docs/用户操作说明.md)，版本下载见 [GitHub Releases](https://github.com/Smile-Arc/FineOps-weekly-report/releases/tag/v2.1.0)。下方 2026 年 9 月的记录用于追溯早期业务口径和接口背景。旧安装路径、操作步骤、配置存储和测试结果仅适用于当时的版本。
 
 ### 程序入口与数据流
 
 - `weekly_load_report.py` 提供 GUI 和 CLI 入口，处理三类指标采集、模板预检、预览、Excel 保存与飞书登记。生成时会复核模板快照，遇到内容变化需重新预览。输出路径不得指向模板，覆盖已有输出前会备份。
 - `fineops_gui.py` 组织后台任务和界面状态。`fineops_views.py`、`fineops_ui.py`、`fineops_dialogs.py`、`fineops_messages.py` 和 `fineops_thresholds.py` 负责页面、弹窗及阈值编辑。`fineops_demo.py` 提供合成演示数据。
+- `fineops_query.py` 与 `fineops_query_view.py` 提供只读即时查询，统计区间为 15 秒至 7 天。CPU 平均窗口只影响 CPU。查询结果不写入本地峰值历史或周报。
 - `fineops_schedule.py` 管理北京时间单次、间隔和 Cron 计划，Windows 登录任务启动后台调度进程。`fineops_peaks.py` 处理采样与覆盖范围。定时统计只更新本机峰值数据，不会自动生成周报或提交飞书。
 - `fineops_runtime.py` 提供用户数据目录、原子写入、互斥、取消与日志脱敏。飞书写入和撤销均需核对预览并确认。记录处于待核对状态时，先查原表和本地台账，避免重复登记。
 
 ### 升级与维护
 
 1. 结束正在执行的任务，停用已启用的旧计划并退出程序。备份 `%LOCALAPPDATA%\FineOpsWeeklyReport` 下的配置、台账、峰值历史及自己生成的周报。备份仅在受控位置保管。
-2. 安装版运行 `FineOps-2.0.0-Setup-x64.exe`。免安装版完整解压 `FineOps-2.0.0.zip`。旧程序目录中的配置按需通过「连接与设置」导入。跨电脑或账号迁移时重新输入密码并登录飞书。
+2. 安装版运行 `FineOps-2.1.0-Setup-x64.exe`。免安装版完整解压 `FineOps-2.1.0.zip`。旧程序目录中的配置按需通过「连接与设置」导入。跨电脑或账号迁移时重新输入密码并登录飞书。
 3. 先用演示模式检查界面，再核对连接、模板、统计日期、输出位置和飞书目标。需要定时统计时重新确认计划。卸载前先停用计划，卸载程序会保留用户数据。
 4. 构建、测试和验收范围见 [README](README.md) 与[测试与验收](docs/测试与验收.md)。安装验证使用独立 AppId 和独立目录，禁止用正式标识运行安装卸载测试。回退时先备份当前数据，恢复此前验证过的程序和匹配的数据副本。
 

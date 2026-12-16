@@ -1,5 +1,5 @@
 ; Compile from the verified local release; never collect user runtime data.
-#define AppVersion "2.0.0"
+#define AppVersion "2.1.0"
 #ifndef PayloadDir
   #define PayloadDir SourcePath + "..\release\FineOps-" + AppVersion
 #endif
@@ -27,7 +27,7 @@ AppVerName={#AppTitle} {#AppVersion}
 AppPublisher=Smile-Arc
 VersionInfoCompany=Smile-Arc
 VersionInfoDescription={#AppTitle} 安装程序
-VersionInfoVersion=2.0.0.0
+VersionInfoVersion=2.1.0.0
 DefaultDirName={code:GetDefaultInstallDir}
 DefaultGroupName={#AppTitle}
 AllowNoIcons=yes

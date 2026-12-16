@@ -1,20 +1,20 @@
-# FineOps 周报助手 2.0.0
+# FineOps 周报助手 2.1.0
 
 面向 Windows 的 FineOps 运维周报工具。从 Prometheus、SkyWalking 和 decision-ops 采集服务器与应用指标，先展示数值、来源、缺失原因及预警/扩容依据，经确认后生成 Excel；飞书巡检登记也先预览目标和内容，再确认提交。
 
 采用与 aTrust 登录助手一致的 CustomTkinter 视觉组件，支持图形界面、APScheduler 后台精确定时与 Cron、静默统计和命令行运行，并保留旧 `--autostart` 入口。Windows 发布包免装 Python。
 
-## 主分支新增功能（尚未发布）
+## v2.1.0 新增即时查询
 
 在「结果与生成 → 即时查询」里选最近一段时间或输入北京时间起止点，点击「立即查询」即可查看 BI、FR 的 50 项指标。无需模板。勾选「仅需核对」可集中查看缺口、无数据和请求失败的项目。即时查询只读取在线指标，保留已有周报预览，不写 Excel 或峰值历史。
 
-统计区间支持 15 秒至 7 天。查询步长控制 Prometheus 计算点间距，CPU 平均窗口只影响 CPU。并发和调度压力受各自接口限制。详见[即时查询操作说明](docs/用户操作说明.md#即时查询)。已发布的 v2.0.0 安装包和 ZIP 不含此功能。
+统计区间支持 15 秒至 7 天。查询步长控制 Prometheus 计算点间距，CPU 平均窗口只影响 CPU。并发和调度压力受各自接口限制。详见[即时查询操作说明](docs/用户操作说明.md#即时查询)。
 
 ## 下载与安装
 
-从 [v2.0.0 正式版](https://github.com/Smile-Arc/FineOps-weekly-report/releases/tag/v2.0.0) 的 Assets 下载 Windows x64 安装包或免安装 ZIP。需要仓库访问权限。下载同名 `.sha256`，在 PowerShell 中运行 `Get-FileHash .\FineOps-2.0.0-Setup-x64.exe -Algorithm SHA256` 比对摘要。校验 ZIP 时替换文件名。GitHub 自动生成的 Source code 压缩包仅供源码开发。
+从 [v2.1.0 正式版](https://github.com/Smile-Arc/FineOps-weekly-report/releases/tag/v2.1.0) 的 Assets 下载 Windows x64 安装包或免安装 ZIP。需要仓库访问权限。下载同名 `.sha256`，在 PowerShell 中运行 `Get-FileHash .\FineOps-2.1.0-Setup-x64.exe -Algorithm SHA256` 比对摘要。校验 ZIP 时替换文件名。GitHub 自动生成的 Source code 压缩包仅供源码开发。
 
-运行 `FineOps-2.0.0-Setup-x64.exe` 安装。安装向导与主程序共用 FineOps 图表标识、固定侧栏、浅色卡片和青绿色主操作。双击后按中文向导选择目录、开始菜单与桌面快捷方式；默认仅供当前用户安装，无需管理员权限。安装后从开始菜单启动，也可通过 Windows「已安装的应用」卸载。免安装版请完整解压 `FineOps-2.0.0.zip` 后运行。
+运行 `FineOps-2.1.0-Setup-x64.exe` 安装。安装向导与主程序共用 FineOps 图表标识、固定侧栏、浅色卡片和青绿色主操作。双击后按中文向导选择目录、开始菜单与桌面快捷方式；默认仅供当前用户安装，无需管理员权限。安装后从开始菜单启动，也可通过 Windows「已安装的应用」卸载。免安装版请完整解压 `FineOps-2.1.0.zip` 后运行。
 
 | 文件 | 用途 |
 |---|---|
@@ -105,7 +105,7 @@ python -m venv .venv
 无需真实平台即可查看界面和合成结果：
 
 ```powershell
-.\release\FineOps-2.0.0\FineOps周报助手.exe --demo
+.\release\FineOps-2.1.0\FineOps周报助手.exe --demo
 .\.venv\Scripts\python.exe weekly_load_report.py --demo
 ```
 
@@ -116,8 +116,8 @@ CLI 推荐先彩排，再核对终端目标与结果后执行：
 ```powershell
 $env:FINOPS_HOST = 'https://your-fineops-host'
 $env:FINOPS_USERNAME = 'your-account'
-.\release\FineOps-2.0.0\FineOpsCLI.exe --src 'C:\Reports\template.xlsx' --out 'C:\Reports\weekly.xlsx' --start 2026-12-01 --end 2026-12-07 --thresholds file --no-gui --dry-run
-.\release\FineOps-2.0.0\FineOpsCLI.exe --src 'C:\Reports\template.xlsx' --out 'C:\Reports\weekly.xlsx' --start 2026-12-01 --end 2026-12-07 --thresholds file --no-gui
+.\release\FineOps-2.1.0\FineOpsCLI.exe --src 'C:\Reports\template.xlsx' --out 'C:\Reports\weekly.xlsx' --start 2026-12-01 --end 2026-12-07 --thresholds file --no-gui --dry-run
+.\release\FineOps-2.1.0\FineOpsCLI.exe --src 'C:\Reports\template.xlsx' --out 'C:\Reports\weekly.xlsx' --start 2026-12-01 --end 2026-12-07 --thresholds file --no-gui
 ```
 
 第二条会展示预览并要求输入 `YES`；无人值守时必须在核对彩排后显式增加 `--yes`，此参数仅授权本次 Excel 生成。`--thresholds file/saved/ask` 分别使用模板/保存快照/询问；省略日期时按符合规则的模板文件名识别。CLI 不自动填报飞书。
@@ -130,7 +130,7 @@ $env:FINOPS_USERNAME = 'your-account'
 .\build\build.ps1
 ```
 
-`build/build.ps1` 安装固定构建依赖、先运行测试、再调用可迁移的 `build/FineOps周报填报.spec`，生成 `dist/FineOps周报助手.exe` 和 `dist/FineOpsCLI.exe`。关键审查记录：[采集与网络](docs/collection-audit.md)、[Excel](docs/excel-audit.md)、[飞书](docs/feishu-audit.md)、[配置与运行态](docs/runtime-audit.md)。历史业务与接口背景保留在 [项目交接文档](FineOps项目交接文档.md)，日常操作以 2.0.0 用户说明为准。
+`build/build.ps1` 安装固定构建依赖、先运行测试、再调用可迁移的 `build/FineOps周报填报.spec`，生成 `dist/FineOps周报助手.exe` 和 `dist/FineOpsCLI.exe`。关键审查记录：[采集与网络](docs/collection-audit.md)、[Excel](docs/excel-audit.md)、[飞书](docs/feishu-audit.md)、[配置与运行态](docs/runtime-audit.md)。历史业务与接口背景保留在 [项目交接文档](FineOps项目交接文档.md)，日常操作以 2.1.0 用户说明为准。
 
 构建时，完整回归日志会写入 `test-results/unittest.log`。最终 exe 完成模拟接口和桌面验收后，在 Git 工作区运行 `tools/package_release.py`。脚本核对程序哈希、归档内容、测试用例清单和文件时间，拒绝使用早于当前源码的测试日志或程序。构建清单记录当前 Git 提交与实际输入文件的 SHA-256。脚本只整理本地交付目录、ZIP 和校验文件，不上传或发布。
 

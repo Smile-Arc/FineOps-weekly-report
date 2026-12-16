@@ -26,8 +26,8 @@ $appId = 'FineOpsWeeklyReport.CronVerification'
 $registryPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${appId}_is1"
 $groupName = 'FineOps Cron安装验收'
 $buildDir = Join-Path $testRoot 'isolated-setup'
-$setup = Join-Path $buildDir 'FineOps-2.0.0-Setup-x64.exe'
-$payload = Join-Path $projectRoot 'release\FineOps-2.0.0'
+$setup = Join-Path $buildDir 'FineOps-2.1.0-Setup-x64.exe'
+$payload = Join-Path $projectRoot 'release\FineOps-2.1.0'
 foreach ($dir in @((Split-Path -Parent $testRoot), $testRoot, $buildDir, $installDir, $isolatedDataDir)) {
     if ((Test-Path -LiteralPath $dir) -and ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Refusing redirected test directory.'
@@ -64,7 +64,7 @@ if (!$Finish) {
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
 $proof = [ordered]@{
     setup_sha256 = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-    release_setup_sha256 = (Get-FileHash -LiteralPath (Join-Path $projectRoot 'release\FineOps-2.0.0-Setup-x64.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    release_setup_sha256 = (Get-FileHash -LiteralPath (Join-Path $projectRoot 'release\FineOps-2.1.0-Setup-x64.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
     isolated_identity = [bool]$IsolatedIdentity
     installer_identity = $appId
     time_beijing = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::UtcNow, 'China Standard Time').ToString('o')
@@ -94,7 +94,7 @@ if (!$Finish) {
 Invoke-Setup 'install.log'
 Check (Test-Path -LiteralPath $registryPath) 'current user uninstall registration'
 $registration = Get-ItemProperty -LiteralPath $registryPath
-Check ($registration.DisplayVersion -eq '2.0.0') 'installed version'
+Check ($registration.DisplayVersion -eq '2.1.0') 'installed version'
 Check ([IO.Path]::GetFullPath($registration.InstallLocation).TrimEnd('\') -eq $installDir.TrimEnd('\')) 'selected install directory'
 function Check-Payload([string]$Stage) {
     foreach ($source in Get-ChildItem -LiteralPath $payload -File -Recurse) {
@@ -127,7 +127,7 @@ try {
     $cliOutput = & (Join-Path $installDir 'FineOpsCLI.exe') --version
 } finally { $env:FINEOPS_DATA_DIR = $previousDataDir }
 $proof['uninstaller_sha256'] = (Get-FileHash -LiteralPath $uninstaller).Hash
-Check (($LASTEXITCODE -eq 0) -and ($cliOutput -match '2.0.0')) 'installed CLI launches'
+Check (($LASTEXITCODE -eq 0) -and ($cliOutput -match '2.1.0')) 'installed CLI launches'
 if ($KeepInstalled) {
     $proof['kept_for_desktop_check'] = $true
     $proof['config_marker_hash'] = $markerHash
