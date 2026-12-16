@@ -180,6 +180,26 @@ class GuiContractTests(unittest.TestCase):
         self.assertFalse(app.tasks[0]["enabled"])
         self.assertEqual(app.tasks, app.cfg["feishu_tasks"])
         self.assertEqual(app.task_tree.item("t1", "values")[-1], "否")
+        self.assertEqual(app.task_tree.selection(), ("t1",))
+
+    def test_import_clears_previous_results_and_actions(self):
+        app = self.app
+        app.preview = {"rows": [{"target": "BI", "metric": "CPU"}]}
+        app.preview_key = "old"
+        app.preview_status.set("old")
+        app.result_file = self.write_old({**core.DEFAULT_CONFIG, "cpu_window": "1m", "feishu_tasks": []})
+        app.render_results()
+        app.quick_panel.rows = [{"status": "有效"}]
+        self.assertEqual(app.stat_vars[0].get(), "1")
+        with patch.object(gui.filedialog, "askopenfilename", return_value=app.result_file):
+            app.import_config()
+        self.assertFalse(app.quick_panel.rows)
+        self.assertEqual(app.quick_panel.cpu.get(), "1m")
+        self.assertTrue(all(var.get() == "—" for var in app.stat_vars))
+        self.assertIn("重新采集", app.preview_status.get())
+        self.assertFalse(app.result_file)
+        self.assertTrue(app.generate_button.instate(["disabled"]))
+        self.assertTrue(app.reveal_button.instate(["disabled"]))
 
     def test_rejected_import_preserves_current_settings_and_history(self):
         path = self.write_old({**core.DEFAULT_CONFIG, "feishu_tasks": [task()]})

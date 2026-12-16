@@ -4,6 +4,12 @@
 
 采用与 aTrust 登录助手一致的 CustomTkinter 视觉组件，支持图形界面、APScheduler 后台精确定时与 Cron、静默统计和命令行运行，并保留旧 `--autostart` 入口。Windows 发布包免装 Python。
 
+## 主分支新增功能（尚未发布）
+
+在「结果与生成 → 即时查询」里选最近一段时间或输入北京时间起止点，点击「立即查询」即可查看 BI、FR 的 50 项指标。无需模板。勾选「仅需核对」可集中查看缺口、无数据和请求失败的项目。即时查询只读取在线指标，保留已有周报预览，不写 Excel 或峰值历史。
+
+统计区间支持 15 秒至 7 天。查询步长控制 Prometheus 计算点间距，CPU 平均窗口只影响 CPU。并发和调度压力受各自接口限制。详见[即时查询操作说明](docs/用户操作说明.md#即时查询)。已发布的 v2.0.0 安装包和 ZIP 不含此功能。
+
 ## 下载与安装
 
 从 [v2.0.0 正式版](https://github.com/Smile-Arc/FineOps-weekly-report/releases/tag/v2.0.0) 的 Assets 下载 Windows x64 安装包或免安装 ZIP。需要仓库访问权限。下载同名 `.sha256`，在 PowerShell 中运行 `Get-FileHash .\FineOps-2.0.0-Setup-x64.exe -Algorithm SHA256` 比对摘要。校验 ZIP 时替换文件名。GitHub 自动生成的 Source code 压缩包仅供源码开发。

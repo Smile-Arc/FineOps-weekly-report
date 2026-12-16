@@ -92,6 +92,8 @@ class Workspace:
         self._build_preview()
         self._build_feishu()
         self._build_settings()
+        from fineops_query_view import QueryPanel
+        self.quick_panel = QueryPanel(self.preview_tab, self)
         self._build_logs()
         self._build_status()
         self.tabs.select(0)
@@ -103,6 +105,8 @@ class Workspace:
 
     def _page_changed(self,index,metadata):
         _key,_name,title,sub=self._metadata[index]
+        if index == 1 and self.result_mode.get() == "即时查询":
+            title, sub = "即时查询", "北京时间 · 只读查询 · 不参与周报生成"
         self.page_title.configure(text=title); self.page_subtitle.configure(text=sub)
         for i,b in enumerate(self.nav_buttons):
             key=self._metadata[i][0]
@@ -329,12 +333,36 @@ class Workspace:
             self.daily_history_empty_label.configure(text="暂无峰值累计记录" if not self.demo else "暂无演示历史记录")
             self._show_empty(tree,self.daily_history_empty,True)
 
+    def select_results(self, mode):
+        self.result_mode.set(mode)
+        if mode == "即时查询":
+            self.report_panel.pack_forget()
+            self.quick_panel.pack(fill="both", expand=True)
+            self.preview_label.configure(textvariable=self.quick_panel.summary)
+        else:
+            self.quick_panel.pack_forget()
+            self.report_panel.pack(fill="both", expand=True)
+            self.preview_label.configure(textvariable=self.preview_status)
+        if self.tabs.current is self.preview_tab:
+            self._page_changed(1, None)
+        self.sync_result_actions()
+
     def _build_preview(self):
-        self.preview_tab,p=self._new_page(1,False)
+        self.preview_tab,shell=self._new_page(1,False)
+        bar = ctk.CTkFrame(shell, fg_color="transparent")
+        bar.pack(fill="x", pady=(0, 8))
+        self.result_mode = tk.StringVar(value="周报预览")
+        self.mode_switch = ctk.CTkSegmentedButton(bar, values=["周报预览", "即时查询"], dynamic_resizing=False,
+            variable=self.result_mode, command=self.select_results, height=30, width=180,
+            selected_color=PRIMARY, selected_hover_color=PRIMARY, font=(FONT, 13))
+        self.mode_switch.pack(side="left", padx=(0, 12))
         self.preview_status=tk.StringVar(value="采集完成后，这里会显示指标状态与判定依据。")
-        self.preview_label=label(p,"",12,SUB,textvariable=self.preview_status,wraplength=700)
-        self.preview_label.pack(fill="x",pady=(0,8))
-        p.bind("<Configure>",lambda e:self.preview_label.configure(wraplength=max(200,e.width-20)))
+        self.preview_label=label(bar,"",12,SUB,textvariable=self.preview_status,wraplength=700)
+        self.preview_label.pack(side="left", fill="x", expand=True)
+        bar.bind("<Configure>",lambda e:self.preview_label.configure(wraplength=max(200,
+            int(e.width/ctk.ScalingTracker.get_widget_scaling(bar))-204)))
+        self.report_panel = p = ctk.CTkFrame(shell, fg_color="transparent")
+        p.pack(fill="both", expand=True)
         self.stat_vars=[tk.StringVar(value="—") for _ in range(4)]
         stats=ctk.CTkFrame(p,fg_color="transparent"); stats.pack(fill="x",pady=(0,14))
         stats.grid_columnconfigure((0,1,2,3),weight=1,uniform="stats")
@@ -376,6 +404,7 @@ class Workspace:
         self.tree.tag_configure("stripe",background="#FAFCFD")
         self.tree.bind("<<TreeviewSelect>>",self.show_detail)
         self.tree.bind("<Double-1>",lambda _:self.open_metric_detail())
+        self.tree.bind("<Return>",lambda _:self.open_metric_detail())
         self.result_empty=ctk.CTkFrame(wrap,fg_color=CARD,corner_radius=0)
         self.result_empty_title=label(self.result_empty,"还没有采集结果",14,bold=True)
         self.result_empty_title.pack(side="left",padx=12)
@@ -429,6 +458,9 @@ class Workspace:
             self.stat_vars[1].set(str(sum(r.get("status","ok")=="ok" for r in rows)))
             self.stat_vars[2].set(str(sum(r.get("warn")=="是" or r.get("scale")=="是" for r in rows)))
             self.stat_vars[3].set(str(sum(r.get("status","ok")!="ok" for r in rows)))
+        else:
+            for stat in self.stat_vars:
+                stat.set("—")
         self._show_empty(self.tree,self.result_empty,not count)
         if not count:
             self.result_empty_title.configure(text="没有匹配的指标" if rows else "还没有采集结果")
@@ -441,7 +473,8 @@ class Workspace:
 
     def sync_result_actions(self):
         if self.controller.busy: return
-        self.generate_button.state(["!disabled"] if self.preview and self.preview_key else ["disabled"])
+        can_generate = self.result_mode.get() == "周报预览" and self.preview and self.preview_key
+        self.generate_button.state(["!disabled"] if can_generate else ["disabled"])
         self.reveal_button.state(["!disabled"] if self.result_file and Path(self.result_file).is_file() else ["disabled"])
 
     def _build_feishu(self):
@@ -496,10 +529,10 @@ class Workspace:
         self.button(body, "检查三类接口连接", self.test_connection,external=True, width=184,
                     image=icon("check", SUB, 16)).pack(anchor="w")
 
-        frame, body = card(page, "并发与应用指标", "承载上限用于计算并发用户占比。")
+        frame, body = card(page, "并发与应用指标", "承载上限用于计算并发占比。平均窗口只影响 CPU，GC 固定按 2 分钟累计。")
         self.settings_cards.append(frame)
         self._pair(body, (("BI 并发承载上限", "conc_limit_bi", 300), ("FR 并发承载上限", "conc_limit_fr", 200)))
-        self._pair(body, (("CPU 平均窗口", "cpu_window", "5m"), ("GC 分位数", "gc_percentile", .99)))
+        self._pair(body, (("CPU 平均窗口（如 5m）", "cpu_window", "5m"), ("GC 分位数（大于 0 且不超过 1）", "gc_percentile", .99)))
 
         frame = ctk.CTkFrame(page, fg_color="transparent")
         self.settings_cards.append(frame)
@@ -534,7 +567,9 @@ class Workspace:
         toolbar=ctk.CTkFrame(p,fg_color="transparent"); toolbar.pack(fill="x",pady=(0,12))
         self.log_filter=tk.StringVar()
         label(toolbar,"查找日志",12,SUB).pack(side="left",padx=(0,10))
-        Entry(toolbar,textvariable=self.log_filter,placeholder_text="查找接口、指标或错误",width=215,height=34).pack(side="left")
+        self.log_search = Entry(toolbar,textvariable=self.log_filter,placeholder_text="查找接口、指标或错误",width=215,height=34)
+        self.log_search.pack(side="left")
+        self.log_search.bind("<Return>", lambda _: self.find_log(), add="+")
         self.button(toolbar,"下一处",self.find_log,width=72,height=34,kind="quiet",track=False).pack(side="left",padx=6)
         self.button(toolbar,"导出脱敏日志",self.export_log,width=120,height=34,track=False).pack(side="right")
         foot=ctk.CTkFrame(p,fg_color="transparent"); foot.pack(side="bottom",fill="x",pady=(10,0))
@@ -548,6 +583,7 @@ class Workspace:
         self.log_text.configure(state="disabled")
         self.log_text.tag_configure("error",foreground="#BA5048")
         self.log_text.tag_configure("warning",foreground="#A76A18")
+        self.log_filter.trace_add("write", self.reset_log_search)
 
     def _build_status(self):
         bar=ctk.CTkFrame(self.workspace,fg_color=CARD,corner_radius=0)
@@ -570,7 +606,7 @@ class Workspace:
         scale=ctk.ScalingTracker.get_widget_scaling(self)
         widths={}
         for key,title,width in cols:
-            anchor="e" if key=="value" else "center" if key in ("status","warn","scale","rows","on","pressure_bi","pressure_fr","users_bi","users_fr") else "w"
+            anchor="e" if key in ("value","avg") else "center" if key in ("status","warn","scale","rows","on","pressure_bi","pressure_fr","users_bi","users_fr","points") else "w"
             tree.heading(key,text=title,anchor=anchor)
             widths[key]=round(width*scale)
             tree.column(key,anchor=anchor,width=widths[key],minwidth=round(55*scale),stretch=False)
@@ -590,9 +626,13 @@ class Workspace:
         def fit_columns(_=None):
             if not widths or not tree.winfo_exists() or not tree.winfo_manager(): return
             available=max(1,tree.winfo_width()-round(4*scale))
-            if column_fit=="balanced":
-                compact = ([("日期",90),("BI 压力",65),("FR 压力",65),("BI 并发",65),("FR 并发",65),("覆盖",84)]
-                           if "day" in widths else [("对象",110),("指标",98),("数值",72),("状态",90),("预警",55),("扩容",55)])
+            if column_fit in ("balanced", "query"):
+                if column_fit == "query":
+                    compact = [("对象",105),("指标",120),("峰值/分位",88),("平均",88),("点数",55),("状态",60)]
+                elif "day" in widths:
+                    compact = [("日期",90),("BI 压力",65),("FR 压力",65),("BI 并发",65),("FR 并发",65),("覆盖",84)]
+                else:
+                    compact = [("对象",110),("指标",98),("数值",72),("状态",90),("预警",55),("扩容",55)]
                 short = available < sum(widths.values())
                 base = dict(widths)
                 for (key,title,_),(brief,size) in zip(cols,compact):
@@ -614,7 +654,7 @@ class Workspace:
                 return
             fixed=sum(widths[key] for key in widths if key not in flexible)
             flex_space=available-fixed
-            mins={key:round((90 if key in ("table",) else 75)*scale) for key in flexible}
+            mins={key:round((90 if key=="table" else 75)*scale) for key in flexible}
             weights={key:widths[key] for key in flexible}
             if flex_space>=sum(mins.values()):
                 total=sum(weights.values()) or 1

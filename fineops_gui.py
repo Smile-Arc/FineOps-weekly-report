@@ -67,10 +67,12 @@ class App(Workspace, ctk.CTk):
         if not self.closing:
             messagebox.showerror("无法完成操作", redact(value), parent=self)
 
-    def config_snapshot(self, credentials=True):
+    def config_snapshot(self, credentials=True, *, cpu_window=None):
         cfg = copy.deepcopy(self.cfg)
         for key in ("host", "username", "password", "atrust_exe", "cpu_window"):
             cfg[key] = self.vars[key].get().strip() if key != "password" else self.vars[key].get()
+        if cpu_window is not None:
+            cfg["cpu_window"] = cpu_window
         for key in ("conc_limit_bi", "conc_limit_fr", "atrust_wait"):
             try: cfg[key] = int(self.vars[key].get())
             except ValueError:
@@ -123,7 +125,9 @@ class App(Workspace, ctk.CTk):
                 tag = "error" if any(x in line for x in ("失败", "错误")) else "warning" if any(x in line for x in ("警告", "缺失", "不完整")) else ""
                 self.log_text.insert("end", line + "\n", tag)
                 if int(self.log_text.index("end-1c").split(".")[0]) > 3000: self.log_text.delete("1.0", "501.0")
-                self.log_text.see("end"); self.log_text.configure(state="disabled")
+                if not self.log_text.tag_ranges("sel"):
+                    self.log_text.see("end")
+                self.log_text.configure(state="disabled")
         except queue.Empty: pass
         try:
             kind, name, value = self.controller.events.get_nowait()
@@ -132,8 +136,10 @@ class App(Workspace, ctk.CTk):
             self.controller.finish(); self.progress.stop(); self.progress.configure(mode="determinate"); self.progress.set(0)
             for w, disabled in self.busy_states: w.state(["disabled"] if disabled else ["!disabled"])
             self.cancel_button.state(["disabled"])
+            if name == "即时查询" and kind in ("error", "cancelled"):
+                self.quick_panel.clear("查询已取消" if kind == "cancelled" else "查询失败，请查看运行记录")
             if kind == "error":
-                self.status.set(f"{name}失败 · 详见日志，可重试")
+                self.status.set(f"{name}失败 · 详见日志" + ("，可重试" if self.retry else ""))
                 self.core.log("[失败] " + value[1]); self.tabs.select(self.log_tab)
                 self.retry_button.state(["!disabled"] if self.retry else ["disabled"])
                 if not self.closing: messagebox.showerror(name + "失败", value[0], parent=self)
@@ -152,7 +158,7 @@ class App(Workspace, ctk.CTk):
 
     def cancel(self):
         self.controller.cancel(); self.cancel_button.state(["disabled"])
-        self.status.set("正在取消 · 等待当前请求超时/返回后安全结束（最多约 30 秒）")
+        self.status.set("正在取消 · 等待当前操作返回或超时后安全结束")
 
     def retry_task(self):
         if self.retry and not self.controller.busy: self.retry()
@@ -199,10 +205,12 @@ class App(Workspace, ctk.CTk):
             return data, self.core.preview_report(src, data, thr, {"BI":cfg["conc_limit_bi"],"FR":cfg["conc_limit_fr"]})
         def done(value):
             self.sample, self.preview = value; self.preview_key = key; self.preview_args = args
+            self.select_results("周报预览")
             rows = self.preview.get("rows", [])
             self.render_results()
             issues = list(dict.fromkeys(self.preview.get("warnings", [])))
-            self.preview_status.set(f"{start:%Y-%m-%d} 至 {end:%Y-%m-%d} · 北京时间 · {len(rows)} 项预览 · {len(issues)} 条提示")
+            last = end.strftime("%m-%d" if start.year == end.year else "%Y-%m-%d")
+            self.preview_status.set(f"{start:%Y-%m-%d} 至 {last} · {len(rows)} 项 · {len(issues)} 条提示")
             for issue in issues: self.core.log("[预览提示] " + str(issue))
             self.tabs.select(self.preview_tab); self.connection.set("采集已完成 · 请核对数据状态")
         self.start("采集并预览", work, done, self.collect_report)
@@ -228,6 +236,8 @@ class App(Workspace, ctk.CTk):
         return show_metric_details(self, self.detail_text)
 
     def generate(self):
+        if self.result_mode.get() == "即时查询":
+            raise ValueError("即时查询不生成 Excel，请切换至周报预览")
         if not self.preview or self.sample is None: raise ValueError("请先采集并查看预览")
         args = self.report_args()
         if args[-1] != self.preview_key: raise ValueError("配置、模板、统计期或输出位置已变化，请重新采集预览")
@@ -345,11 +355,16 @@ class App(Workspace, ctk.CTk):
         subprocess.Popen(["explorer.exe", "/select,", str(Path(self.result_file).resolve())])
 
     def refresh_tasks(self):
+        selection = self.task_tree.selection()
         self.task_tree.delete(*self.task_tree.get_children())
         for task in self.tasks:
             self.task_tree.insert("", "end", iid=task["id"], values=(task.get("name"),task.get("table_name") or task.get("table_id"),len(task.get("records") or []),"是" if task.get("enabled") else "否"))
         if hasattr(self, "task_empty"):
             self._show_empty(self.task_tree, self.task_empty, not self.tasks)
+        if selection and self.task_tree.exists(selection[0]):
+            self.task_tree.selection_set(selection[0])
+            self.task_tree.focus(selection[0])
+            self.task_tree.see(selection[0])
 
     def selected_task(self):
         selection = self.task_tree.selection()
@@ -551,9 +566,18 @@ class App(Workspace, ctk.CTk):
             if value is not None:var.set(str(value))
         self.remember.set(False)
         self.tasks = copy.deepcopy(tasks)
+        self.task_tree.selection_remove(*self.task_tree.selection())
         self.refresh_tasks()
-        self.preview = self.sample = self.preview_key = None
-        self.render_results()
+        self.preview = self.sample = self.preview_key = self.preview_args = None
+        self.result_file = ""
+        self.retry = None
+        self.retry_button.state(["disabled"])
+        self.connection.set("连接尚未检查")
+        self.preview_status.set("配置已导入，请重新采集预览。")
+        self.quick_panel.clear()
+        self.quick_panel.cpu.set(self.vars["cpu_window"].get())
+        self.result_filter.set("全部指标")
+        self.result_search.set("")  # Triggers render_results with the new, empty preview.
         for new, value in states:
             try:
                 if not new.exists(): atomic_json(new, value)
@@ -573,6 +597,10 @@ class App(Workspace, ctk.CTk):
     def shortcut(self):
         if self.demo:return
         self.start("创建快捷方式",self.core.create_desktop_shortcut,lambda result:messagebox.showinfo("快捷方式",str(result[1]),parent=self))
+
+    def reset_log_search(self, *_):
+        self.log_text.tag_remove("sel", "1.0", "end")
+        self.log_feedback.set("")
 
     def find_log(self):
         text=self.log_filter.get()
